@@ -3,8 +3,12 @@ name: Build Forge 1.20.1 Mod
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,8 +28,19 @@ jobs:
       - name: Build and Test
         run: ./gradlew test build --no-daemon
 
-      - name: Upload Mod JAR
+      - name: Upload Mod JAR Artifact
         uses: actions/upload-artifact@v4
         with:
           name: geminichat-forge-1.20.1
           path: build/libs/geminichat-forge-*.jar
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          JAR_PATH="$(ls build/libs/geminichat-forge-*.jar | head -n 1)"
+          gh release create "$TAG" "$JAR_PATH" \
+            --title "Gemini Chat $TAG (Forge 1.20.1)" \
+            --generate-notes
