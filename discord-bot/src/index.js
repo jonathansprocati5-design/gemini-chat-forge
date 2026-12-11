@@ -3,6 +3,7 @@ import { BridgeClient } from './bridgeClient.js';
 import { registerSlashCommands } from './commands.js';
 import { loadConfig, validateConfig } from './config.js';
 import { GeminiAudioClient } from './geminiAudio.js';
+import { MusicManager, checkBinaryAvailable, formatDuration } from './musicManager.js';
 import { VoiceManager } from './voiceManager.js';
 import { parseDiscordTextTrigger } from './wakeword.js';
 
@@ -84,11 +85,16 @@ async function main() {
     ttsVoice: config.ttsVoice,
   });
 
+  const musicManager = new MusicManager({ config });
+
   const voiceManager = new VoiceManager({
     config,
     audioClient,
     bridgeClient,
+    musicManager,
   });
+
+  let musicToolsStatus = { ytdlp: false, ffmpeg: false };
 
   const client = new Client({
     intents: [
@@ -112,7 +118,22 @@ async function main() {
       console.error('[Discord] Erro ao registrar comandos slash:', err.message);
     }
 
-    const health = await bridgeClient.health();
+    const [ytdlpCheck, ffmpegCheck, health] = await Promise.all([
+      checkBinaryAvailable(config.ytdlpPath, '--version'),
+      checkBinaryAvailable(config.ffmpegPath, '-version'),
+      bridgeClient.health(),
+    ]);
+    musicToolsStatus = { ytdlp: ytdlpCheck.available, ffmpeg: ffmpegCheck.available };
+
+    if (ytdlpCheck.available && ffmpegCheck.available) {
+      console.log(`[Musica] Pronta! yt-dlp (${ytdlpCheck.version}) + ffmpeg detectados.`);
+    } else {
+      console.warn(
+        `[Musica] Aviso: yt-dlp=${ytdlpCheck.available ? 'OK' : 'FALTANDO'}, ffmpeg=${ffmpegCheck.available ? 'OK' : 'FALTANDO'}. ` +
+          'Para tocar musica online, instale ambos (Windows: winget install yt-dlp.yt-dlp Gyan.FFmpeg).'
+      );
+    }
+
     if (health.ok) {
       console.log(
         `[Bridge] Conectado ao servidor Minecraft! Modelo: ${health.model} | Jogadores online: ${health.onlinePlayers}/${health.maxPlayers}`
@@ -144,14 +165,116 @@ async function main() {
             ? `palavra-chave (${config.wakeWords.join(', ')})`
             : 'sempre ouvindo';
         await interaction.editReply(
-          `🎙️ Conectado em **${voiceChannel.name}**! Modo: **${modeDesc}** | Voz (TTS): **${voiceManager.ttsEnabled ? 'ON' : 'OFF'}**.`
+          `🎙️ Conectado em **${voiceChannel.name}**! Modo: **${modeDesc}** | Voz (TTS): **${voiceManager.ttsEnabled ? 'ON' : 'OFF'}** | Use \`/play\` ou diga *"Gemini, toca..."* para musica online.`
         );
         return;
       }
 
       if (commandName === 'leave') {
         const left = voiceManager.leave(interaction.guildId);
-        await interaction.reply(left ? '👋 Sai do canal de voz.' : 'Nao estou em nenhum canal de voz.');
+        await interaction.reply(left ? '👋 Sai do canal de voz e parei a musica.' : 'Nao estou em nenhum canal de voz.');
+        return;
+      }
+
+      if (commandName === 'play') {
+        const voiceChannel = interaction.member?.voice?.channel;
+        if (!voiceChannel) {
+          await interaction.reply({
+            content: 'Entre em um canal de voz primeiro antes de usar `/play`.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        const query = interaction.options.getString('busca', true);
+        await interaction.deferReply();
+
+        const session = await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
+        const username = interaction.member?.displayName || interaction.user.username;
+
+        const res = await musicManager.enqueue({
+          guildId: interaction.guildId,
+          connection: session.connection,
+          textChannel: interaction.channel,
+          query,
+          requestedBy: username,
+          isTtsActive: voiceManager.isTtsActive(interaction.guildId),
+        });
+
+        const first = res.added[0];
+        if (res.added.length > 1) {
+          await interaction.editReply(
+            `🎶 **${res.added.length} musicas** adicionadas da playlist! ${res.startedImmediately ? `Tocando agora: **${first.title}**` : `Fila atual: ${res.queueLength} musicas.`}`
+          );
+        } else if (res.startedImmediately) {
+          await interaction.editReply(
+            `🎵 Tocando agora: **${first.title}** (${formatDuration(first.duration)})\n🔗 ${first.url}`
+          );
+        } else {
+          await interaction.editReply(
+            `➕ Adicionada na fila (#${res.queueLength}): **${first.title}** (${formatDuration(first.duration)})`
+          );
+        }
+        return;
+      }
+
+      if (commandName === 'pause') {
+        const ok = musicManager.pause(interaction.guildId);
+        await interaction.reply(ok ? '⏸️ Musica pausada.' : 'Nenhuma musica tocando para pausar.');
+        return;
+      }
+
+      if (commandName === 'resume') {
+        const ok = musicManager.resume(interaction.guildId);
+        await interaction.reply(ok ? '▶️ Musica retomada.' : 'Nenhuma musica pausada.');
+        return;
+      }
+
+      if (commandName === 'skip') {
+        const skipped = musicManager.skip(interaction.guildId);
+        await interaction.reply(
+          skipped ? `⏭️ Musica pulada: **${skipped.title}**.` : 'Nenhuma musica tocando para pular.'
+        );
+        return;
+      }
+
+      if (commandName === 'stop') {
+        const stopped = musicManager.stop(interaction.guildId);
+        await interaction.reply(
+          stopped ? '⏹️ Musica parada e fila limpa.' : 'Nenhuma musica tocando no momento.'
+        );
+        return;
+      }
+
+      if (commandName === 'volume') {
+        const level = interaction.options.getInteger('nivel', true);
+        const applied = musicManager.setVolume(interaction.guildId, level);
+        await interaction.reply(`🔊 Volume da musica ajustado para **${applied}%**.`);
+        return;
+      }
+
+      if (commandName === 'queue') {
+        const snap = musicManager.getQueueSnapshot(interaction.guildId);
+        if (!snap.currentTrack && snap.queue.length === 0) {
+          await interaction.reply('🎵 A fila de musicas esta vazia. Use `/play <musica>` ou diga *"Gemini, toca..."* na call!');
+          return;
+        }
+        const lines = [];
+        if (snap.currentTrack) {
+          lines.push(
+            `🎵 **Tocando agora${snap.paused ? ' (pausada)' : ''}:** ${snap.currentTrack.title} (${formatDuration(snap.currentTrack.duration)}) — pedido por ${snap.currentTrack.requestedBy}`
+          );
+        }
+        lines.push(`🔊 **Volume:** ${snap.volumePercent}%`);
+        if (snap.queue.length > 0) {
+          lines.push('**Proximas na fila:**');
+          snap.queue.slice(0, 10).forEach((t, idx) => {
+            lines.push(`${idx + 1}. ${t.title} (${formatDuration(t.duration)}) — ${t.requestedBy}`);
+          });
+          if (snap.queue.length > 10) {
+            lines.push(`... e mais ${snap.queue.length - 10} musica(s).`);
+          }
+        }
+        await interaction.reply(lines.join('\n'));
         return;
       }
 
@@ -221,6 +344,9 @@ async function main() {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const health = await bridgeClient.health();
         const session = voiceManager.getSession(interaction.guildId);
+        const musicSnap = musicManager.getQueueSnapshot(interaction.guildId);
+        const musicLine = `- **Musica online:** yt-dlp=${musicToolsStatus.ytdlp ? 'OK' : 'FALTANDO'}, ffmpeg=${musicToolsStatus.ffmpeg ? 'OK' : 'FALTANDO'} | ${musicSnap.currentTrack ? `Tocando: ${musicSnap.currentTrack.title} (vol ${musicSnap.volumePercent}%)` : 'Parada'}`;
+
         if (health.ok) {
           await interaction.editReply(
             [
@@ -231,10 +357,11 @@ async function main() {
               `- **Memoria publica:** ${health.publicMemorySize} msgs`,
               `- **Visao 3D / Tela:** ${health.raycastVisionEnabled ? 'ON' : 'OFF'} / ${health.screenCaptureEnabled ? 'ON' : 'OFF'}`,
               `- **Call de voz:** ${session ? `Conectado em ${session.voiceChannel.name}` : 'Desconectado'} (modo: ${voiceManager.voiceMode}, TTS: ${voiceManager.ttsEnabled ? 'ON' : 'OFF'})`,
+              musicLine,
             ].join('\n')
           );
         } else {
-          await interaction.editReply(`❌ Ponte Minecraft offline: ${health.error}`);
+          await interaction.editReply(`❌ Ponte Minecraft offline: ${health.error}\n${musicLine}`);
         }
         return;
       }
@@ -312,7 +439,7 @@ async function main() {
 
     if (!parsed.prompt && !hasImageAttachments) {
       await message.reply(
-        'Use `@gemini-public <pergunta>`, `@gemini-private <pergunta>`, ou envie um print junto com sua pergunta!'
+        'Use `@gemini-public <pergunta>`, `@gemini-private <pergunta>`, `/play <musica>`, ou envie um print junto com sua pergunta!'
       );
       return;
     }

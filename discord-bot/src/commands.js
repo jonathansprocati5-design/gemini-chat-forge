@@ -8,7 +8,49 @@ export function buildSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('leave')
-      .setDescription('Desconecta o Gemini da call de voz atual.'),
+      .setDescription('Desconecta o Gemini da call de voz atual e para a musica.'),
+
+    new SlashCommandBuilder()
+      .setName('play')
+      .setDescription('Busca e toca uma musica online na call de voz (YouTube, SoundCloud, URL, playlist).')
+      .addStringOption((opt) =>
+        opt
+          .setName('busca')
+          .setDescription('Nome da musica ou link (YouTube, SoundCloud, etc.)')
+          .setRequired(true)
+      ),
+
+    new SlashCommandBuilder()
+      .setName('pause')
+      .setDescription('Pausa a musica atual na call.'),
+
+    new SlashCommandBuilder()
+      .setName('resume')
+      .setDescription('Continua a musica pausada na call.'),
+
+    new SlashCommandBuilder()
+      .setName('skip')
+      .setDescription('Pula para a proxima musica da fila.'),
+
+    new SlashCommandBuilder()
+      .setName('stop')
+      .setDescription('Para a musica e limpa toda a fila (mantem o bot na call).'),
+
+    new SlashCommandBuilder()
+      .setName('queue')
+      .setDescription('Mostra a musica tocando agora e a fila de reproducao.'),
+
+    new SlashCommandBuilder()
+      .setName('volume')
+      .setDescription('Ajusta o volume da musica na call (0 a 150%).')
+      .addIntegerOption((opt) =>
+        opt
+          .setName('nivel')
+          .setDescription('Volume em porcentagem (ex: 50)')
+          .setMinValue(0)
+          .setMaxValue(150)
+          .setRequired(true)
+      ),
 
     new SlashCommandBuilder()
       .setName('voice-mode')
@@ -64,7 +106,7 @@ export function buildSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('status')
-      .setDescription('Mostra o status da conexao com o servidor Minecraft Forge e do bot de voz.'),
+      .setDescription('Mostra o status da conexao com o servidor Minecraft Forge, voz e musica.'),
   ];
 }
 

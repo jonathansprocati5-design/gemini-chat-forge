@@ -40,6 +40,10 @@ export function loadConfig(env = process.env) {
     ttsModel: String(env.TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
     ttsVoice: String(env.TTS_VOICE || 'Kore').trim(),
     sttModel: String(env.STT_MODEL || 'gemini-3.5-flash-lite').trim(),
+    ytdlpPath: String(env.YTDLP_PATH || 'yt-dlp').trim(),
+    ffmpegPath: String(env.FFMPEG_PATH || 'ffmpeg').trim(),
+    musicDefaultVolume: Math.max(0, Math.min(150, parseIntSafe(env.MUSIC_DEFAULT_VOLUME, 50))),
+    musicVoiceCommands: parseBool(env.MUSIC_VOICE_COMMANDS, true),
     autoChatChannelId: String(env.AUTO_CHAT_CHANNEL_ID || '').trim(),
   };
 }

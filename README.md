@@ -1,14 +1,14 @@
-# Gemini Chat — Forge 1.20.1 + Bot de Voz/Imagens no Discord (v2.0.0)
+# Gemini Chat — Forge 1.20.1 + Bot de Voz, Música & Imagens no Discord (v2.1.0)
 
-Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking**) que integra o **Google Gemini** ao chat do jogo e a um **bot de voz e imagens no Discord**, compartilhando a **mesma memória persistente**, contexto real do servidor, visão 3D, captura opcional de tela do Minecraft e ferramentas (*Function Calling*).
+Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking**) que integra o **Google Gemini** ao chat do jogo e a um **bot de voz, música online e imagens no Discord**, compartilhando a **mesma memória persistente**, contexto real do servidor, visão 3D, captura opcional de tela do Minecraft e ferramentas (*Function Calling*).
 
 > **Instalação flexível:**
 > - **No servidor:** obrigatório colocar o `.jar` em `mods/`.
-> - **Nos jogadores (cliente):** **totalmente opcional**! Quem não instalar entra normalmente no modpack original e já usa chat + visão 3D (`look_at_target`) + voz/prints no Discord. Quem instalar o mesmo `.jar` na pasta `mods/` do cliente desbloqueia a **captura real da tela do Minecraft** (`capture_player_screen`) com controle total de privacidade.
+> - **Nos jogadores (cliente):** **totalmente opcional**! Quem não instalar entra normalmente no modpack original e já usa chat + visão 3D (`look_at_target`) + voz/música/prints no Discord. Quem instalar o mesmo `.jar` na pasta `mods/` do cliente desbloqueia a **captura real da tela do Minecraft** (`capture_player_screen`) com controle total de privacidade.
 
 ---
 
-## O que tem na v2.0.0
+## O que tem na v2.1.0
 
 ### 1. Chat público e privado no Minecraft
 - `@gemini-public <pergunta>` — responde para **todos** no servidor.
@@ -29,8 +29,11 @@ Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking*
 3. **Prints e imagens no chat do Discord:**
    - Qualquer jogador pode colar prints/imagens no Discord (com `@gemini`, mencionando o bot, respondendo ao bot, usando `/ask` ou no canal automático) e o Gemini analisa usando a mesma memória e contexto do servidor.
 
-### 4. Bot de voz e imagens no Discord (`discord-bot/`)
+### 4. Bot de voz, música online e imagens no Discord (`discord-bot/`)
 - Conecta na call de voz do Discord (já preparado para criptografia **DAVE E2EE** via `@snazzah/davey`).
+- **Música online na call (YouTube, SoundCloud, URLs e playlists via `yt-dlp` + `ffmpeg`):**
+  - Comandos `/play`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue` e `/volume`, além de controle **por voz** (*"Gemini, toca..."*, *"Gemini, pausa"*, *"Gemini, pula"*, *"Gemini, volume 50"*).
+  - **Pausa/retomada automática:** quando o Gemini fala uma resposta na call, a música pausa automaticamente e continua exatamente de onde parou logo em seguida!
 - Escuta por **palavra-chave** (`"Gemini..."`, configurável) ou modo **sempre ouvindo** (`/voice-mode`).
 - Transcreve a fala com Gemini STT, envia à ponte HTTP local do mod Forge (usando a **mesma memória, visão e ferramentas do servidor**) e responde **falando na call** via **Gemini TTS** (`gemini-3.8-flash-lite-tts`) + texto no canal!
 - Dizer `"Gemini no privado ..."` na call envia a resposta privada na DM usando sua memória privada.
@@ -44,7 +47,7 @@ Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking*
 
 ## Instalação Rápida — Mod Forge 1.20.1
 
-1. Baixe `geminichat-forge-1.20.1-2.0.0.jar` na aba [**Releases**](../../releases).
+1. Baixe `geminichat-forge-1.20.1-2.1.0.jar` na aba [**Releases**](../../releases).
 2. Coloque o `.jar` na pasta `mods/` do seu **servidor Forge 1.20.1**.
    - *(Opcional)* Se algum jogador quiser que o Gemini enxergue menus/tela real do Minecraft (`capture_player_screen`), basta colocar o mesmo `.jar` na pasta `mods/` do cliente dele.
 3. Inicie o servidor para gerar `config/geminichat.toml`.
@@ -58,16 +61,16 @@ Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking*
 
 ---
 
-## Instalação Rápida — Bot de Voz & Imagens no Discord
+## Instalação Rápida — Bot de Voz, Música & Imagens no Discord
 
-Requisitos: **Node.js 18.18+** (recomendado Node 22 LTS).
+Requisitos: **Node.js 18.18+** (recomendado Node 22 LTS) e, para música online, **`yt-dlp` + `ffmpeg`** (`winget install yt-dlp.yt-dlp Gyan.FFmpeg` no Windows).
 
 1. No servidor Minecraft (como OP ou no console), ative a ponte HTTP local gerando um token seguro:
    ```text
    /gemini bridge gentoken
    ```
    Copie o `BRIDGE_TOKEN` gerado.
-2. Baixe `gemini-discord-bot-v2.0.0.zip` na aba [**Releases**](../../releases) (ou use a pasta [`discord-bot/`](discord-bot/)).
+2. Baixe `gemini-discord-bot-v2.1.0.zip` na aba [**Releases**](../../releases) (ou use a pasta [`discord-bot/`](discord-bot/)).
 3. Crie um bot no [Discord Developer Portal](https://discord.com/developers/applications):
    - Em **Bot → Privileged Gateway Intents**, ative **Message Content Intent**.
    - Convide o bot para seu servidor com permissões de **ler/enviar mensagens**, **conectar/falar em voz** e **usar comandos de aplicativo**.
@@ -81,8 +84,8 @@ Requisitos: **Node.js 18.18+** (recomendado Node 22 LTS).
 5. Para vincular sua conta do Minecraft ao Discord (unificando memória privada, visão da sua tela e permissões de OP):
    - No Minecraft: `/gemini link`
    - No Discord: `/link <CODIGO>`
-6. Entre em uma call no Discord e digite `/join`, depois diga:
-   > *"Gemini, olha o que tem na minha frente!"* ou *"Gemini, olha minha tela, o que é isso?"*
+6. Entre em uma call no Discord e digite `/join` (ou `/play <musica>`), depois diga:
+   > *"Gemini, toca Linkin Park In The End"*, *"Gemini, olha o que tem na minha frente!"* ou *"Gemini, olha minha tela, o que é isso?"*
 
 Veja mais detalhes em [`discord-bot/README.md`](discord-bot/README.md).
 
@@ -112,12 +115,15 @@ Veja mais detalhes em [`discord-bot/README.md`](discord-bot/README.md).
 | Comando / Uso | Descrição |
 | --- | --- |
 | `/join` / `/leave` | Entra ou sai da sua call de voz |
+| `/play <busca ou link>` | Busca e toca música online (YouTube, SoundCloud, playlists) na call |
+| `/pause` / `/resume` / `/skip` / `/stop` | Controla a reprodução e a fila de músicas |
+| `/queue` / `/volume <0-150>` | Mostra a fila de músicas ou ajusta o volume |
 | `/voice-mode <wakeword\|always>` | Alterna entre ativação por palavra-chave (`"Gemini..."`) e sempre ouvindo |
 | `/tts <true\|false>` | Liga/desliga resposta falada (voz) do Gemini na call |
 | `/link <codigo>` / `/unlink` | Vincula ou desvincula sua conta do Minecraft |
 | `/ask <pergunta> [privado] [imagem]` | Faz uma pergunta (com print opcional) usando a memória compartilhada |
 | `/clear [publico]` | Limpa memória privada (ou pública se OP vinculado) |
-| `/status` | Verifica conexão com o servidor Minecraft Forge |
+| `/status` | Verifica conexão com o servidor Minecraft Forge, voz e música |
 | Enviar print/imagem + `@gemini` ou `@Bot` | Analisa prints/imagens diretamente no chat do Discord |
 
 ---
@@ -127,7 +133,7 @@ Veja mais detalhes em [`discord-bot/README.md`](discord-bot/README.md).
 ### Mod Forge 1.20.1 (requer JDK 17)
 ```bash
 ./gradlew test build
-# JAR gerado em: build/libs/geminichat-forge-1.20.1-2.0.0.jar
+# JAR gerado em: build/libs/geminichat-forge-1.20.1-2.1.0.jar
 ```
 
 ### Bot do Discord (requer Node.js 18.18+)

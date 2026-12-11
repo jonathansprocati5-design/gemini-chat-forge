@@ -1,6 +1,6 @@
 {
   "name": "gemini-chat-discord-bot",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Companion Discord voice and image bot integrated with the Gemini Chat Forge 1.20.1 Minecraft mod (shared memory, live game context, vision, and tools).",
   "type": "module",
   "main": "src/index.js",

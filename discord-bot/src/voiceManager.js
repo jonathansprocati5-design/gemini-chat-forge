@@ -11,18 +11,21 @@ import {
 } from '@discordjs/voice';
 import prism from 'prism-media';
 import { computeRms16, downsample48kStereoTo16kMono, pcmToWav, wavToPcm48kStereo } from './audio.js';
+import { parseMusicVoiceCommand } from './musicIntent.js';
+import { formatDuration } from './musicManager.js';
 import { parseVoiceTranscript } from './wakeword.js';
 
 /**
  * Manages Discord voice channel sessions: captures user speech with DAVE E2EE support,
- * transcribes via Gemini STT, checks wake-word, forwards to the Minecraft Forge bridge
- * (sharing memory, context, vision, and tools), and plays back Gemini TTS in the call.
+ * transcribes via Gemini STT, handles direct voice music commands or forwards prompts
+ * to the Minecraft Forge bridge, and plays back Gemini TTS while cleanly pausing/resuming music.
  */
 export class VoiceManager {
-  constructor({ config, audioClient, bridgeClient }) {
+  constructor({ config, audioClient, bridgeClient, musicManager = null }) {
     this.config = config;
     this.audioClient = audioClient;
     this.bridgeClient = bridgeClient;
+    this.musicManager = musicManager;
     this.sessions = new Map(); // guildId -> session
     this.voiceMode = config.voiceMode;
     this.ttsEnabled = config.ttsEnabled;
@@ -40,8 +43,19 @@ export class VoiceManager {
     return this.sessions.get(guildId) || null;
   }
 
+  isTtsActive(guildId) {
+    const session = this.sessions.get(guildId);
+    return Boolean(session && (session.isPlaying || session.playbackQueue.length > 0));
+  }
+
   async join({ voiceChannel, textChannel }) {
     const guildId = voiceChannel.guild.id;
+    const existing = this.sessions.get(guildId);
+    if (existing && existing.voiceChannel.id === voiceChannel.id) {
+      if (textChannel) existing.textChannel = textChannel;
+      return existing;
+    }
+
     this.leave(guildId);
 
     const connection = joinVoiceChannel({
@@ -74,7 +88,7 @@ export class VoiceManager {
     });
 
     player.on('error', (err) => {
-      console.error('[VoiceManager] Erro no player de audio:', err.message);
+      console.error('[VoiceManager] Erro no player de voz TTS:', err.message);
       session.isPlaying = false;
       this._drainPlaybackQueue(session);
     });
@@ -100,6 +114,7 @@ export class VoiceManager {
 
   leave(guildId) {
     const session = this.sessions.get(guildId);
+    this.musicManager?.cleanupGuild(guildId);
     if (!session) return false;
     this.sessions.delete(guildId);
     try {
@@ -119,6 +134,7 @@ export class VoiceManager {
     for (const guildId of [...this.sessions.keys()]) {
       this.leave(guildId);
     }
+    this.musicManager?.cleanupAll();
   }
 
   _handleUserSpeakingStart(session, userId) {
@@ -190,10 +206,7 @@ export class VoiceManager {
     });
 
     opusStream.on('error', () => finalize());
-    decoder.on('error', () => {
-      // Single corrupted UDP packet can happen in Discord voice; safely finalize
-      finalize();
-    });
+    decoder.on('error', () => finalize());
     decoder.on('end', finalize);
     opusStream.on('end', finalize);
 
@@ -215,6 +228,15 @@ export class VoiceManager {
     const username = member?.displayName || member?.user?.username || userId;
     console.log(`[Voice] ${username} (${parsed.visibility}): ${parsed.prompt}`);
 
+    // Direct voice music controls (e.g. "Gemini, toca...", "Gemini, pausa", "Gemini, pula")
+    if (this.musicManager && this.config.musicVoiceCommands !== false) {
+      const musicCmd = parseMusicVoiceCommand(parsed.prompt);
+      if (musicCmd) {
+        await this._handleVoiceMusicCommand(session, username, musicCmd);
+        return;
+      }
+    }
+
     const result = await this.bridgeClient.chat({
       prompt: parsed.prompt,
       discordUserId: userId,
@@ -234,7 +256,6 @@ export class VoiceManager {
     const replyText = result.reply || '';
     if (!replyText) return;
 
-    // Send text transcript/reply in DM (if private) or bound text channel (if public)
     if (parsed.visibility === 'PRIVATE' && member?.user) {
       await member.user
         .send(`🎙️ **Você (voz privada):** ${parsed.prompt}\n✨ **Gemini:** ${replyText.slice(0, 1800)}`)
@@ -246,14 +267,89 @@ export class VoiceManager {
         .catch(() => {});
     }
 
-    // Speak the reply in the voice channel when public & TTS enabled
     if (this.ttsEnabled && parsed.visibility === 'PUBLIC') {
-      try {
-        const ttsWav = await this.audioClient.synthesizeSpeech(replyText);
-        this.enqueueWavPlayback(session, ttsWav);
-      } catch (err) {
-        console.error('[VoiceManager] Falha no Gemini TTS (resposta enviada em texto):', err.message);
+      await this.speakText(session, replyText);
+    }
+  }
+
+  async _handleVoiceMusicCommand(session, username, cmd) {
+    const guildId = session.guildId;
+    const sendText = (msg) => session.textChannel?.send(msg).catch(() => {});
+
+    try {
+      if (cmd.action === 'play') {
+        await sendText(`🔎 **${username}** pediu por voz: \`${cmd.query}\`...`);
+        const res = await this.musicManager.enqueue({
+          guildId,
+          connection: session.connection,
+          textChannel: session.textChannel,
+          query: cmd.query,
+          requestedBy: username,
+          isTtsActive: this.isTtsActive(guildId),
+        });
+        const first = res.added[0];
+        if (res.startedImmediately) {
+          await sendText(`🎵 Tocando agora: **${first.title}** (${formatDuration(first.duration)})`);
+        } else {
+          await sendText(`➕ Adicionada na fila (#${res.queueLength}): **${first.title}**`);
+        }
+        return;
       }
+
+      if (cmd.action === 'pause') {
+        const ok = this.musicManager.pause(guildId);
+        await sendText(ok ? `⏸️ **${username}** pausou a musica por voz.` : 'Nenhuma musica tocando para pausar.');
+        return;
+      }
+
+      if (cmd.action === 'resume') {
+        const ok = this.musicManager.resume(guildId);
+        await sendText(ok ? `▶️ **${username}** retomou a musica por voz.` : 'Nenhuma musica pausada.');
+        return;
+      }
+
+      if (cmd.action === 'skip') {
+        const skipped = this.musicManager.skip(guildId);
+        await sendText(skipped ? `⏭️ **${username}** pulou **${skipped.title}**.` : 'Nenhuma musica tocando para pular.');
+        return;
+      }
+
+      if (cmd.action === 'stop') {
+        const stopped = this.musicManager.stop(guildId);
+        await sendText(stopped ? `⏹️ **${username}** parou a musica e limpou a fila.` : 'Nenhuma musica tocando.');
+        return;
+      }
+
+      if (cmd.action === 'volume') {
+        const vol = this.musicManager.setVolume(guildId, cmd.volume);
+        await sendText(`🔊 **${username}** ajustou o volume da musica para **${vol}%**.`);
+        return;
+      }
+
+      if (cmd.action === 'nowplaying') {
+        const snap = this.musicManager.getQueueSnapshot(guildId);
+        const msg = snap.currentTrack
+          ? `🎵 Tocando agora: **${snap.currentTrack.title}** (${formatDuration(snap.currentTrack.duration)}) | Fila: ${snap.queue.length} | Volume: ${snap.volumePercent}%`
+          : 'Nenhuma musica tocando no momento.';
+        await sendText(msg);
+        if (this.ttsEnabled) {
+          await this.speakText(
+            session,
+            snap.currentTrack ? `Está tocando ${snap.currentTrack.title}.` : 'Não há nenhuma música tocando agora.'
+          );
+        }
+      }
+    } catch (err) {
+      await sendText(`❌ [Musica] ${err.message}`);
+    }
+  }
+
+  async speakText(session, text) {
+    try {
+      const ttsWav = await this.audioClient.synthesizeSpeech(text);
+      this.enqueueWavPlayback(session, ttsWav);
+    } catch (err) {
+      console.error('[VoiceManager] Falha no Gemini TTS (resposta enviada em texto):', err.message);
     }
   }
 
@@ -265,11 +361,21 @@ export class VoiceManager {
   }
 
   _drainPlaybackQueue(session) {
-    if (session.isPlaying || session.playbackQueue.length === 0) {
+    if (session.isPlaying) {
       return;
     }
+    if (session.playbackQueue.length === 0) {
+      // Resume background music right where it paused once Gemini finishes speaking
+      this.musicManager?.resumeAfterTts(session.guildId);
+      return;
+    }
+
     const wavBuffer = session.playbackQueue.shift();
     session.isPlaying = true;
+
+    // Pause active music cleanly and switch subscription to the TTS player
+    this.musicManager?.pauseForTts(session.guildId);
+    session.connection.subscribe(session.player);
 
     try {
       const pcm48kStereo = wavToPcm48kStereo(wavBuffer);

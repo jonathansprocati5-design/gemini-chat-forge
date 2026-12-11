@@ -77,7 +77,7 @@ public final class GeminiChatMod {
         // Strictly isolated client-only init (never loaded on dedicated servers)
         DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> ClientBootstrap::init);
 
-        LOGGER.info("Gemini Chat v2.0.0 carregado. Configure sua API Key em config/{}",
+        LOGGER.info("Gemini Chat v2.1.0 carregado. Configure sua API Key em config/{}",
                 GeminiConfig.CONFIG_FILE_NAME);
     }
 
