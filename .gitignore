@@ -34,4 +34,6 @@ config/geminichat-links.json
 
 # Discord Bot
 discord-bot/node_modules/
+discord-bot/voice-settings.json
+
 

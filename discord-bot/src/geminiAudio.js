@@ -2,15 +2,34 @@ import { ensureWavBuffer } from './audio.js';
 
 /**
  * Minimal Gemini REST client dedicated to audio transcription (STT)
- * and speech synthesis (TTS) for the Discord voice bot.
+ * and speech synthesis (TTS) with live voice & tone/style control.
  */
 export class GeminiAudioClient {
-  constructor({ apiKey, apiBaseUrl, sttModel, ttsModel, ttsVoice }) {
+  constructor({ apiKey, apiBaseUrl, sttModel, ttsModel, ttsVoice, ttsStyle = '' }) {
     this.apiKey = apiKey;
     this.apiBaseUrl = String(apiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
     this.sttModel = sttModel || 'gemini-3.5-flash-lite';
     this.ttsModel = ttsModel || 'gemini-3.8-flash-lite-tts';
     this.ttsVoice = ttsVoice || 'Kore';
+    this.ttsStyle = String(ttsStyle || '').trim();
+  }
+
+  setVoice(voiceName) {
+    if (voiceName && String(voiceName).trim()) {
+      this.ttsVoice = String(voiceName).trim();
+    }
+  }
+
+  setStyle(styleText) {
+    this.ttsStyle = String(styleText || '').trim();
+  }
+
+  getVoiceSettings() {
+    return {
+      ttsModel: this.ttsModel,
+      ttsVoice: this.ttsVoice,
+      ttsStyle: this.ttsStyle,
+    };
   }
 
   /**
@@ -76,11 +95,14 @@ export class GeminiAudioClient {
 
   /**
    * Synthesizes spoken audio (WAV buffer) from text using Gemini TTS.
+   * Uses structured {@code part.speechMetadata.style} on Gemini 3.8+ TTS models
+   * (so style instructions are never spoken aloud), with inline prefix fallback for legacy 2.5 TTS.
    *
    * @param {string} text
+   * @param {{ voice?: string, style?: string }} [overrides]
    * @returns {Promise<Buffer>}
    */
-  async synthesizeSpeech(text) {
+  async synthesizeSpeech(text, overrides = {}) {
     const cleanText = String(text || '')
       .replace(/```[\s\S]*?```/g, '')
       .replace(/[*_`#]/g, '')
@@ -92,12 +114,28 @@ export class GeminiAudioClient {
       throw new Error('Texto vazio para sintese de voz.');
     }
 
+    const voiceName = overrides.voice ? String(overrides.voice).trim() : this.ttsVoice;
+    const style = overrides.style !== undefined ? String(overrides.style || '').trim() : this.ttsStyle;
+    const isLegacy25 = /^gemini-2\.5-/i.test(this.ttsModel);
+
+    let textPart;
+    if (style && isLegacy25) {
+      textPart = { text: `Speak in this style (${style}): ${cleanText}` };
+    } else if (style) {
+      textPart = {
+        text: cleanText,
+        speechMetadata: { style },
+      };
+    } else {
+      textPart = { text: cleanText };
+    }
+
     const endpoint = `${this.apiBaseUrl}/models/${encodeURIComponent(this.ttsModel)}:generateContent`;
     const payload = {
       contents: [
         {
           role: 'user',
-          parts: [{ text: cleanText }],
+          parts: [textPart],
         },
       ],
       generationConfig: {
@@ -105,7 +143,7 @@ export class GeminiAudioClient {
         speechConfig: {
           voiceConfig: {
             prebuiltVoiceConfig: {
-              voiceName: this.ttsVoice,
+              voiceName,
             },
           },
         },

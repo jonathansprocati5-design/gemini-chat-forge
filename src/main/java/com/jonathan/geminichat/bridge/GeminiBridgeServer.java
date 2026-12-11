@@ -140,7 +140,7 @@ public final class GeminiBridgeServer {
         MinecraftServer srv = this.minecraftServer;
         JsonObject out = new JsonObject();
         out.addProperty("ok", true);
-        out.addProperty("version", "2.1.0");
+        out.addProperty("version", "2.2.0");
         out.addProperty("model", GeminiConfig.MODEL.get());
         out.addProperty("apiKeyConfigured", GeminiConfig.isApiKeyConfigured());
         out.addProperty("onlinePlayers", srv != null ? srv.getPlayerCount() : 0);

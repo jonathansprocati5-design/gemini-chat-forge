@@ -39,6 +39,8 @@ export function loadConfig(env = process.env) {
     ttsEnabled: parseBool(env.TTS_ENABLED, true),
     ttsModel: String(env.TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
     ttsVoice: String(env.TTS_VOICE || 'Kore').trim(),
+    ttsStyle: String(env.TTS_STYLE || '').trim(),
+    voiceSettingsFile: String(env.VOICE_SETTINGS_FILE || 'voice-settings.json').trim(),
     sttModel: String(env.STT_MODEL || 'gemini-3.5-flash-lite').trim(),
     ytdlpPath: String(env.YTDLP_PATH || 'yt-dlp').trim(),
     ffmpegPath: String(env.FFMPEG_PATH || 'ffmpeg').trim(),

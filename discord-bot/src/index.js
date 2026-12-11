@@ -1,9 +1,19 @@
+import path from 'node:path';
 import { Client, Events, GatewayIntentBits, MessageFlags } from 'discord.js';
 import { BridgeClient } from './bridgeClient.js';
 import { registerSlashCommands } from './commands.js';
 import { loadConfig, validateConfig } from './config.js';
 import { GeminiAudioClient } from './geminiAudio.js';
 import { MusicManager, checkBinaryAvailable, formatDuration } from './musicManager.js';
+import {
+  formatVoiceListMessage,
+  getStyleAutocompleteChoices,
+  getVoiceAutocompleteChoices,
+  loadSavedVoiceSettings,
+  normalizeStyle,
+  resolveVoiceName,
+  saveVoiceSettings,
+} from './voiceCatalog.js';
 import { VoiceManager } from './voiceManager.js';
 import { parseDiscordTextTrigger } from './wakeword.js';
 
@@ -72,6 +82,11 @@ async function main() {
     process.exit(1);
   }
 
+  const voiceSettingsPath = path.resolve(process.cwd(), config.voiceSettingsFile || 'voice-settings.json');
+  const savedVoice = loadSavedVoiceSettings(voiceSettingsPath);
+  const initialVoice = savedVoice?.ttsVoice || config.ttsVoice;
+  const initialStyle = savedVoice?.ttsStyle !== null && savedVoice?.ttsStyle !== undefined ? savedVoice.ttsStyle : config.ttsStyle;
+
   const bridgeClient = new BridgeClient({
     bridgeUrl: config.bridgeUrl,
     bridgeToken: config.bridgeToken,
@@ -82,7 +97,8 @@ async function main() {
     apiBaseUrl: config.geminiApiBaseUrl,
     sttModel: config.sttModel,
     ttsModel: config.ttsModel,
-    ttsVoice: config.ttsVoice,
+    ttsVoice: initialVoice,
+    ttsStyle: initialStyle,
   });
 
   const musicManager = new MusicManager({ config });
@@ -143,8 +159,20 @@ async function main() {
     }
   });
 
-  // Handle Slash Commands
+  // Handle Slash Commands & Autocomplete
   client.on(Events.InteractionCreate, async (interaction) => {
+    if (interaction.isAutocomplete()) {
+      if (interaction.commandName === 'voice') {
+        const focused = interaction.options.getFocused(true);
+        if (focused.name === 'voz') {
+          await interaction.respond(getVoiceAutocompleteChoices(focused.value)).catch(() => {});
+        } else if (focused.name === 'estilo') {
+          await interaction.respond(getStyleAutocompleteChoices(focused.value)).catch(() => {});
+        }
+      }
+      return;
+    }
+
     if (!interaction.isChatInputCommand()) return;
 
     const { commandName } = interaction;
@@ -294,6 +322,98 @@ async function main() {
         return;
       }
 
+      if (commandName === 'voice') {
+        const sub = interaction.options.getSubcommand();
+        if (sub === 'list') {
+          const cur = audioClient.getVoiceSettings();
+          await interaction.reply({
+            content: formatVoiceListMessage(cur.ttsVoice, cur.ttsStyle),
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        if (sub === 'status') {
+          const cur = audioClient.getVoiceSettings();
+          await interaction.reply({
+            content: [
+              `🗣️ **Voz atual do Gemini:** \`${cur.ttsVoice}\``,
+              `🎭 **Tom/Estilo atual:** ${cur.ttsStyle ? `\`${cur.ttsStyle}\`` : '*padrao (neutro)*'}`,
+              `🤖 **Modelo TTS:** \`${cur.ttsModel}\``,
+              `🔊 **TTS na call:** ${voiceManager.ttsEnabled ? 'ATIVADO' : 'DESATIVADO'}`,
+            ].join('\n'),
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        if (sub === 'reset') {
+          audioClient.setVoice('Kore');
+          audioClient.setStyle('');
+          saveVoiceSettings(voiceSettingsPath, { ttsVoice: 'Kore', ttsStyle: '' });
+          await interaction.reply('🔄 Voz do Gemini restaurada para **`Kore`** e estilo redefinido para **neutro**.');
+          return;
+        }
+
+        if (sub === 'set') {
+          const rawVoice = interaction.options.getString('voz');
+          const rawStyle = interaction.options.getString('estilo');
+          const shouldTest = interaction.options.getBoolean('testar') ?? true;
+
+          if (!rawVoice && rawStyle === null) {
+            await interaction.reply({
+              content: 'Informe pelo menos `voz` ou `estilo`! Ex.: `/voice set voz:Puck estilo:animado e amigavel`. Use `/voice list` para ver todas as 30 vozes.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+
+          if (rawVoice) {
+            const resolved = resolveVoiceName(rawVoice);
+            if (!resolved) {
+              await interaction.reply({
+                content: `❌ Nome de voz invalido: \`${rawVoice}\`. Use \`/voice list\` para ver as 30 vozes disponiveis.`,
+                flags: MessageFlags.Ephemeral,
+              });
+              return;
+            }
+            audioClient.setVoice(resolved);
+          }
+
+          if (rawStyle !== null) {
+            audioClient.setStyle(normalizeStyle(rawStyle));
+          }
+
+          const updated = audioClient.getVoiceSettings();
+          saveVoiceSettings(voiceSettingsPath, {
+            ttsVoice: updated.ttsVoice,
+            ttsStyle: updated.ttsStyle,
+          });
+
+          const session = voiceManager.getSession(interaction.guildId);
+          const willSpeakPreview = Boolean(shouldTest && session && voiceManager.ttsEnabled);
+
+          await interaction.reply(
+            [
+              `🗣️ Voz do Gemini atualizada e salva!`,
+              `- **Voz:** \`${updated.ttsVoice}\``,
+              `- **Tom/Estilo:** ${updated.ttsStyle ? `\`${updated.ttsStyle}\`` : '*padrao (neutro)*'}`,
+              willSpeakPreview ? '- 🔊 Falando frase de teste na call agora...' : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          );
+
+          if (willSpeakPreview) {
+            const previewText = updated.ttsStyle
+              ? `Olá! Agora estou falando com a voz ${updated.ttsVoice}, no estilo ${updated.ttsStyle}.`
+              : `Olá! Agora estou falando com a voz ${updated.ttsVoice}.`;
+            voiceManager.speakText(session, previewText).catch(() => {});
+          }
+          return;
+        }
+      }
+
       if (commandName === 'link') {
         const code = interaction.options.getString('codigo', true);
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
@@ -345,6 +465,8 @@ async function main() {
         const health = await bridgeClient.health();
         const session = voiceManager.getSession(interaction.guildId);
         const musicSnap = musicManager.getQueueSnapshot(interaction.guildId);
+        const voiceCfg = audioClient.getVoiceSettings();
+        const voiceLine = `- **Voz TTS:** \`${voiceCfg.ttsVoice}\` | **Estilo:** ${voiceCfg.ttsStyle ? `\`${voiceCfg.ttsStyle}\`` : 'neutro'} (${voiceCfg.ttsModel})`;
         const musicLine = `- **Musica online:** yt-dlp=${musicToolsStatus.ytdlp ? 'OK' : 'FALTANDO'}, ffmpeg=${musicToolsStatus.ffmpeg ? 'OK' : 'FALTANDO'} | ${musicSnap.currentTrack ? `Tocando: ${musicSnap.currentTrack.title} (vol ${musicSnap.volumePercent}%)` : 'Parada'}`;
 
         if (health.ok) {
@@ -357,11 +479,12 @@ async function main() {
               `- **Memoria publica:** ${health.publicMemorySize} msgs`,
               `- **Visao 3D / Tela:** ${health.raycastVisionEnabled ? 'ON' : 'OFF'} / ${health.screenCaptureEnabled ? 'ON' : 'OFF'}`,
               `- **Call de voz:** ${session ? `Conectado em ${session.voiceChannel.name}` : 'Desconectado'} (modo: ${voiceManager.voiceMode}, TTS: ${voiceManager.ttsEnabled ? 'ON' : 'OFF'})`,
+              voiceLine,
               musicLine,
             ].join('\n')
           );
         } else {
-          await interaction.editReply(`❌ Ponte Minecraft offline: ${health.error}\n${musicLine}`);
+          await interaction.editReply(`❌ Ponte Minecraft offline: ${health.error}\n${voiceLine}\n${musicLine}`);
         }
         return;
       }

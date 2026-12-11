@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { buildSlashCommands } from '../src/commands.js';
+import { GeminiAudioClient } from '../src/geminiAudio.js';
+import {
+  PREBUILT_VOICES,
+  getStyleAutocompleteChoices,
+  getVoiceAutocompleteChoices,
+  loadSavedVoiceSettings,
+  normalizeStyle,
+  resolveVoiceName,
+  saveVoiceSettings,
+} from '../src/voiceCatalog.js';
+
+test('voiceCatalog has all 30 prebuilt voices and resolves names & custom IDs', () => {
+  assert.equal(PREBUILT_VOICES.length, 30);
+  assert.equal(resolveVoiceName('kore'), 'Kore');
+  assert.equal(resolveVoiceName('PUCK'), 'Puck');
+  assert.equal(resolveVoiceName('voice_custom_123'), 'voice_custom_123');
+  assert.equal(resolveVoiceName('invalid voice!'), null);
+
+  assert.equal(normalizeStyle('neutro'), '');
+  assert.equal(normalizeStyle('padrão'), '');
+  assert.equal(normalizeStyle('animado e amigavel'), 'animado e amigavel');
+
+  const voiceChoices = getVoiceAutocompleteChoices('fen');
+  assert.ok(voiceChoices.some((c) => c.value === 'Fenrir'));
+
+  const styleChoices = getStyleAutocompleteChoices('pirata dramatico');
+  assert.equal(styleChoices[0].value, 'pirata dramatico');
+});
+
+test('voiceCatalog persists and reloads voice/style settings from disk', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-voice-'));
+  const file = path.join(tmpDir, 'voice-settings.json');
+  try {
+    saveVoiceSettings(file, { ttsVoice: 'Fenrir', ttsStyle: 'serio e dramatico' });
+    const loaded = loadSavedVoiceSettings(file);
+    assert.deepEqual(loaded, { ttsVoice: 'Fenrir', ttsStyle: 'serio e dramatico' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('GeminiAudioClient sends speechMetadata.style on Gemini 3.8 TTS and falls back on 2.5 TTS', async () => {
+  const capturedPayloads = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      capturedPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      const fakePcm = Buffer.alloc(16, 1).toString('base64');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: fakePcm } }],
+              },
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const client38 = new GeminiAudioClient({
+      apiKey: 'fake',
+      apiBaseUrl: baseUrl,
+      ttsModel: 'gemini-3.8-flash-lite-tts',
+      ttsVoice: 'Puck',
+      ttsStyle: 'animado e amigavel',
+    });
+    await client38.synthesizeSpeech('Cuidado com a horda!');
+    assert.equal(capturedPayloads[0].contents[0].parts[0].text, 'Cuidado com a horda!');
+    assert.deepEqual(capturedPayloads[0].contents[0].parts[0].speechMetadata, { style: 'animado e amigavel' });
+    assert.equal(
+      capturedPayloads[0].generationConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+      'Puck'
+    );
+
+    const client25 = new GeminiAudioClient({
+      apiKey: 'fake',
+      apiBaseUrl: baseUrl,
+      ttsModel: 'gemini-2.5-flash-preview-tts',
+      ttsVoice: 'Charon',
+      ttsStyle: 'sussurrando',
+    });
+    await client25.synthesizeSpeech('Eles estao vindo.');
+    assert.equal(capturedPayloads[1].contents[0].parts[0].speechMetadata, undefined);
+    assert.ok(capturedPayloads[1].contents[0].parts[0].text.includes('sussurrando'));
+
+    const commandNames = buildSlashCommands().map((c) => c.name);
+    assert.ok(commandNames.includes('voice'));
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});

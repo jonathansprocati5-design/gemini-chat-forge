@@ -1,4 +1,4 @@
-# Gemini Chat — Forge 1.20.1 + Bot de Voz, Música & Imagens no Discord (v2.1.0)
+# Gemini Chat — Forge 1.20.1 + Bot de Voz, Música & Imagens no Discord (v2.2.0)
 
 Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking**) que integra o **Google Gemini** ao chat do jogo e a um **bot de voz, música online e imagens no Discord**, compartilhando a **mesma memória persistente**, contexto real do servidor, visão 3D, captura opcional de tela do Minecraft e ferramentas (*Function Calling*).
 
@@ -8,7 +8,7 @@ Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking*
 
 ---
 
-## O que tem na v2.1.0
+## O que tem na v2.2.0
 
 ### 1. Chat público e privado no Minecraft
 - `@gemini-public <pergunta>` — responde para **todos** no servidor.
@@ -47,7 +47,7 @@ Mod para **Minecraft Forge 1.20.1** (pronto para modpacks como **Cursed Walking*
 
 ## Instalação Rápida — Mod Forge 1.20.1
 
-1. Baixe `geminichat-forge-1.20.1-2.1.0.jar` na aba [**Releases**](../../releases).
+1. Baixe `geminichat-forge-1.20.1-2.2.0.jar` na aba [**Releases**](../../releases).
 2. Coloque o `.jar` na pasta `mods/` do seu **servidor Forge 1.20.1**.
    - *(Opcional)* Se algum jogador quiser que o Gemini enxergue menus/tela real do Minecraft (`capture_player_screen`), basta colocar o mesmo `.jar` na pasta `mods/` do cliente dele.
 3. Inicie o servidor para gerar `config/geminichat.toml`.
@@ -70,7 +70,7 @@ Requisitos: **Node.js 18.18+** (recomendado Node 22 LTS) e, para música online,
    /gemini bridge gentoken
    ```
    Copie o `BRIDGE_TOKEN` gerado.
-2. Baixe `gemini-discord-bot-v2.1.0.zip` na aba [**Releases**](../../releases) (ou use a pasta [`discord-bot/`](discord-bot/)).
+2. Baixe `gemini-discord-bot-v2.2.0.zip` na aba [**Releases**](../../releases) (ou use a pasta [`discord-bot/`](discord-bot/)).
 3. Crie um bot no [Discord Developer Portal](https://discord.com/developers/applications):
    - Em **Bot → Privileged Gateway Intents**, ative **Message Content Intent**.
    - Convide o bot para seu servidor com permissões de **ler/enviar mensagens**, **conectar/falar em voz** e **usar comandos de aplicativo**.
@@ -120,6 +120,7 @@ Veja mais detalhes em [`discord-bot/README.md`](discord-bot/README.md).
 | `/queue` / `/volume <0-150>` | Mostra a fila de músicas ou ajusta o volume |
 | `/voice-mode <wakeword\|always>` | Alterna entre ativação por palavra-chave (`"Gemini..."`) e sempre ouvindo |
 | `/tts <true\|false>` | Liga/desliga resposta falada (voz) do Gemini na call |
+| `/voice set\|list\|status\|reset` | Escolhe entre as 30 vozes do Gemini + tom/estilo ao vivo (com teste na call e salvo em disco) |
 | `/link <codigo>` / `/unlink` | Vincula ou desvincula sua conta do Minecraft |
 | `/ask <pergunta> [privado] [imagem]` | Faz uma pergunta (com print opcional) usando a memória compartilhada |
 | `/clear [publico]` | Limpa memória privada (ou pública se OP vinculado) |

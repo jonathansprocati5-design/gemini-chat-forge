@@ -74,6 +74,43 @@ export function buildSlashCommands() {
       ),
 
     new SlashCommandBuilder()
+      .setName('voice')
+      .setDescription('Escolhe a voz e o tom/estilo de fala do Gemini na call de voz.')
+      .addSubcommand((sub) =>
+        sub
+          .setName('set')
+          .setDescription('Altera a voz e/ou o tom/estilo do Gemini (salvo automaticamente).')
+          .addStringOption((opt) =>
+            opt
+              .setName('voz')
+              .setDescription('Nome da voz (ex: Kore, Puck, Charon, Fenrir, Aoede) ou ID customizado')
+              .setAutocomplete(true)
+          )
+          .addStringOption((opt) =>
+            opt
+              .setName('estilo')
+              .setDescription('Tom/estilo da fala (ex: animado e amigavel, sussurrando, ou "neutro" para limpar)')
+              .setAutocomplete(true)
+          )
+          .addBooleanOption((opt) =>
+            opt
+              .setName('testar')
+              .setDescription('Se true e o bot estiver na call, fala uma frase curta de teste na hora (padrao: true)')
+          )
+      )
+      .addSubcommand((sub) =>
+        sub
+          .setName('list')
+          .setDescription('Lista todas as 30 vozes prontas do Gemini (femininas e masculinas) e exemplos de estilo.')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('status').setDescription('Mostra a voz, o tom/estilo e o modelo TTS ativos agora.')
+      )
+      .addSubcommand((sub) =>
+        sub.setName('reset').setDescription('Volta para a voz padrao (Kore) e remove o tom/estilo personalizado.')
+      ),
+
+    new SlashCommandBuilder()
       .setName('link')
       .setDescription('Vincula sua conta do Discord ao seu jogador no Minecraft usando o codigo de /gemini link.')
       .addStringOption((opt) =>

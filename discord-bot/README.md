@@ -1,4 +1,4 @@
-# Gemini Chat — Bot de Voz, Música Online & Imagens no Discord (`v2.1.0`)
+# Gemini Chat — Bot de Voz, Música Online & Imagens no Discord (`v2.2.0`)
 
 Bot companheiro em **Node.js** que se conecta à ponte HTTP local do mod **Gemini Chat (Forge 1.20.1)** para compartilhar a mesma memória de conversa, contexto em tempo real do Minecraft, visão 3D, captura de tela opcional, ferramentas do servidor e **música online na call**.
 
@@ -44,6 +44,16 @@ Bot companheiro em **Node.js** que se conecta à ponte HTTP local do mod **Gemin
    npm install
    npm start
    ```
+
+## Voz e Tom/Estilo do Gemini na Call (`/voice`)
+
+Você pode escolher entre as **30 vozes prontas** do Gemini (14 femininas e 16 masculinas, ou um ID customizado do Google AI Studio) e ainda definir um **tom/estilo de fala** ao vivo no Discord — tudo salvo automaticamente em `voice-settings.json`:
+
+- `/voice set voz:<nome> estilo:<tom> [testar:true|false]` — troca a voz e/ou o estilo na hora (com autocompletar e frase de teste imediata se o bot estiver na call!).
+  - Exemplos de estilo: `animado e amigavel`, `serio, tenso e dramatico como sobrevivente de apocalipse zumbi`, `sussurrando com suspense`, `narrador epico de filme`, `neutro` (para limpar o estilo).
+- `/voice list` — mostra todas as 30 vozes prontas com descrição.
+- `/voice status` — mostra a voz, o estilo e o modelo TTS ativos.
+- `/voice reset` — volta para a voz padrão (`Kore`) e estilo neutro.
 
 ## Música Online na Call (Comandos e Voz)
 
