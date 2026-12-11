@@ -31,7 +31,7 @@ Mod **100% server-side** para **Minecraft Forge 1.20.1** (pronto para modpacks c
 
 ## Instalação Rápida
 
-1. Baixe o arquivo `geminichat-forge-1.20.1-1.0.0.jar` na aba [**Releases**](../../releases) (ou compile do código-fonte abaixo).
+1. Baixe o arquivo `geminichat-forge-1.20.1-1.1.0.jar` na aba [**Releases**](../../releases) (ou compile do código-fonte abaixo).
 2. Coloque o `.jar` dentro da pasta `mods/` do seu servidor Forge 1.20.1.
 3. Inicie o servidor uma vez para gerar o arquivo `config/geminichat.toml`.
 4. Crie uma chave de API gratuita no **Google AI Studio**: https://aistudio.google.com/apikey
@@ -63,6 +63,8 @@ Mod **100% server-side** para **Minecraft Forge 1.20.1** (pronto para modpacks c
 | --- | --- | --- |
 | `/gemini public <mensagem>` | Todos | Pergunta ao Gemini no chat público |
 | `/gemini private <mensagem>` | Todos | Pergunta ao Gemini no privado |
+| `/gemini model` | Todos | Mostra o modelo Gemini ativo no momento |
+| `/gemini model <nome>` | OP | Altera o modelo na hora (com autocompletar) e salva em `config/geminichat.toml` |
 | `/gemini clear` | Todos | Limpa sua memória privada de conversa |
 | `/gemini clear public` | OP | Limpa a memória pública do servidor |
 | `/gemini status` | Todos | Mostra modelo ativo, status da API Key, gatilhos e memória |
@@ -98,7 +100,7 @@ Requisitos: **Java 17 (JDK 17)**.
 
 O `.jar` final (reobfuscado para Forge 1.20.1) será gerado em:
 ```text
-build/libs/geminichat-forge-1.20.1-1.0.0.jar
+build/libs/geminichat-forge-1.20.1-1.1.0.jar
 ```
 
 ---

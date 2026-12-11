@@ -190,6 +190,24 @@ public final class GeminiConfig {
         return !resolveApiKey().isBlank();
     }
 
+    private static final java.util.regex.Pattern MODEL_ID_PATTERN =
+            java.util.regex.Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$");
+
+    public static boolean isValidModelId(String modelId) {
+        return modelId != null && MODEL_ID_PATTERN.matcher(modelId.trim()).matches();
+    }
+
+    public static boolean setModel(String newModel) {
+        if (!isValidModelId(newModel)) {
+            return false;
+        }
+        String trimmed = newModel.trim();
+        MODEL.set(trimmed);
+        MODEL.save();
+        LOGGER.info("Modelo do Gemini alterado para '{}' e salvo em {}.", trimmed, CONFIG_FILE_NAME);
+        return true;
+    }
+
     public static boolean reloadFromDisk() {
         try {
             Path configPath = FMLPaths.CONFIGDIR.get().resolve(CONFIG_FILE_NAME);
