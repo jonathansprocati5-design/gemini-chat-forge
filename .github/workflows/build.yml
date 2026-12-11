@@ -1,4 +1,4 @@
-name: Build Forge 1.20.1 Mod
+name: Build Forge 1.20.1 Mod & Discord Bot
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-forge-mod:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,7 +25,7 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build and Test
+      - name: Build and Test Forge Mod
         run: ./gradlew test build --no-daemon
 
       - name: Upload Mod JAR Artifact
@@ -34,13 +34,50 @@ jobs:
           name: geminichat-forge-1.20.1
           path: build/libs/geminichat-forge-*.jar
 
+  test-discord-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: discord-bot/package-lock.json
+
+      - name: Install Dependencies
+        working-directory: discord-bot
+        run: npm ci
+
+      - name: Run Discord Bot Tests
+        working-directory: discord-bot
+        run: npm test
+
+  publish-release:
+    needs: [ build-forge-mod, test-discord-bot ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Mod JAR Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: geminichat-forge-1.20.1
+          path: release-assets
+
+      - name: Package Discord Bot ZIP
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          zip -r "release-assets/gemini-discord-bot-${TAG}.zip" discord-bot \
+            -x "discord-bot/node_modules/*" "discord-bot/.env"
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          JAR_PATH="$(ls build/libs/geminichat-forge-*.jar | head -n 1)"
-          gh release create "$TAG" "$JAR_PATH" \
-            --title "Gemini Chat $TAG (Forge 1.20.1)" \
+          gh release create "$TAG" release-assets/* \
+            --title "Gemini Chat $TAG (Forge 1.20.1 + Discord Voice & Vision)" \
             --generate-notes

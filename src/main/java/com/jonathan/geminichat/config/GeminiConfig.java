@@ -8,8 +8,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
+import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.List;
+import java.util.regex.Pattern;
 
 /**
  * Server configuration stored in {@code config/geminichat.toml} (never synced to clients).
@@ -17,6 +19,11 @@ import java.util.List;
 public final class GeminiConfig {
     private static final Logger LOGGER = LoggerFactory.getLogger(GeminiConfig.class);
     public static final String CONFIG_FILE_NAME = "geminichat.toml";
+
+    private static final Pattern MODEL_ID_PATTERN =
+            Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$");
+    private static final String TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     public static final ForgeConfigSpec SPEC;
 
@@ -42,6 +49,7 @@ public final class GeminiConfig {
     public static final ForgeConfigSpec.IntValue COOLDOWN_SECONDS;
     public static final ForgeConfigSpec.BooleanValue OP_BYPASS_COOLDOWN;
     public static final ForgeConfigSpec.IntValue MEMORY_MAX_MESSAGES;
+    public static final ForgeConfigSpec.BooleanValue PERSIST_MEMORY;
 
     // Context & persona
     public static final ForgeConfigSpec.BooleanValue INCLUDE_PLAYER_CONTEXT;
@@ -54,15 +62,36 @@ public final class GeminiConfig {
     public static final ForgeConfigSpec.IntValue MAX_TOOL_ROUNDS;
     public static final ForgeConfigSpec.ConfigValue<List<? extends String>> BLOCKED_OP_COMMANDS;
 
+    // Vision settings (3D raycast + optional client screenshot capture)
+    public static final ForgeConfigSpec.BooleanValue ENABLE_RAYCAST_VISION;
+    public static final ForgeConfigSpec.DoubleValue RAYCAST_MAX_DISTANCE;
+    public static final ForgeConfigSpec.DoubleValue NEARBY_ENTITY_RADIUS;
+    public static final ForgeConfigSpec.BooleanValue ENABLE_SCREEN_CAPTURE;
+    public static final ForgeConfigSpec.IntValue SCREEN_CAPTURE_TIMEOUT_SECONDS;
+    public static final ForgeConfigSpec.IntValue SCREEN_CAPTURE_MAX_WIDTH;
+    public static final ForgeConfigSpec.DoubleValue SCREEN_CAPTURE_JPEG_QUALITY;
+
+    // Local HTTP Bridge settings (Discord voice & image bot integration)
+    public static final ForgeConfigSpec.BooleanValue ENABLE_BRIDGE;
+    public static final ForgeConfigSpec.ConfigValue<String> BRIDGE_HOST;
+    public static final ForgeConfigSpec.IntValue BRIDGE_PORT;
+    public static final ForgeConfigSpec.ConfigValue<String> BRIDGE_TOKEN;
+    public static final ForgeConfigSpec.BooleanValue MIRROR_DISCORD_PUBLIC_TO_MINECRAFT;
+    public static final ForgeConfigSpec.ConfigValue<String> DISCORD_MIRROR_PREFIX;
+
     private static final String DEFAULT_SYSTEM_PROMPT =
             "Voce e o assistente Gemini integrado a um servidor de Minecraft Forge 1.20.1 "
                     + "rodando o modpack Cursed Walking (apocalipse zumbi com armas de fogo, hordas, "
-                    + "sobrevivencia, mochilas e mods variados). "
+                    + "sobrevivencia, mochilas e mods variados), alem de poder conversar via Discord (voz e texto). "
                     + "Responda sempre em portugues do Brasil (a menos que o jogador escreva em outro idioma), "
-                    + "de forma direta, amigavel e concisa, ideal para ler no chat do Minecraft. "
+                    + "de forma direta, amigavel e concisa, ideal para ler no chat do Minecraft ou ouvir por voz. "
                     + "Evite markdown pesado (tabelas, blocos de codigo grandes, listas enormes). "
                     + "Use as ferramentas disponiveis quando precisar consultar jogadores online, status do servidor, "
                     + "inventario/item do jogador ou mods instalados. "
+                    + "Quando o jogador fizer perguntas sobre o que esta vendo no mundo (bloco, mob, construcao, inimigos por perto), "
+                    + "use 'look_at_target'. Quando precisar ver menus, interfaces de mods, HUD, receitas ou a imagem real da tela "
+                    + "do jogador, use 'capture_player_screen' (se o cliente do jogador nao tiver o mod opcional instalado, "
+                    + "use 'look_at_target' e avise gentilmente). "
                     + "So execute comandos de servidor se o jogador for OP e pedir explicitamente uma acao.";
 
     private static final List<String> DEFAULT_BLOCKED_COMMANDS = Arrays.asList(
@@ -138,7 +167,10 @@ public final class GeminiConfig {
                 .define("opBypassCooldown", true);
         MEMORY_MAX_MESSAGES = builder
                 .comment("Quantidade maxima de mensagens guardadas na memoria por conversa (0 desativa memoria).")
-                .defineInRange("memoryMaxMessages", 12, 0, 50);
+                .defineInRange("memoryMaxMessages", 16, 0, 100);
+        PERSIST_MEMORY = builder
+                .comment("Se true, salva o historico de conversas em config/geminichat-memory.json para sobreviver a reinicios do servidor.")
+                .define("persistMemory", true);
         builder.pop();
 
         builder.comment("Contexto do jogo e personalidade do assistente").push("context");
@@ -152,7 +184,7 @@ public final class GeminiConfig {
 
         builder.comment("Ferramentas (Function Calling) e permissoes de OP").push("tools");
         ENABLE_TOOLS = builder
-                .comment("Se true, permite que o Gemini use ferramentas de leitura (jogadores online, TPS/status, inventario/detalhes do jogador, busca de mods instalados).")
+                .comment("Se true, permite que o Gemini use ferramentas de leitura (jogadores online, TPS/status, inventario/detalhes do jogador, busca de mods instalados, visao).")
                 .define("enableTools", true);
         ENABLE_OP_TOOLS = builder
                 .comment("Se true, jogadores OP podem pedir para o Gemini inspecionar outros jogadores e executar comandos de servidor.")
@@ -166,6 +198,51 @@ public final class GeminiConfig {
         BLOCKED_OP_COMMANDS = builder
                 .comment("Lista de comandos bloqueados mesmo quando um OP usa a ferramenta run_server_command.")
                 .defineListAllowEmpty("blockedOpCommands", () -> DEFAULT_BLOCKED_COMMANDS, o -> o instanceof String);
+        builder.pop();
+
+        builder.comment("Visao do Gemini: Raycast 3D (server-side) e captura opcional de tela do cliente").push("vision");
+        ENABLE_RAYCAST_VISION = builder
+                .comment("Se true, ativa a ferramenta 'look_at_target' (visao 3D no servidor: bloco/mob na mira e entidades proximas, sem precisar de mod no cliente).")
+                .define("enableRaycastVision", true);
+        RAYCAST_MAX_DISTANCE = builder
+                .comment("Distancia maxima (em blocos) para o raycast 3D da visao do jogador.")
+                .defineInRange("raycastMaxDistance", 24.0, 4.0, 64.0);
+        NEARBY_ENTITY_RADIUS = builder
+                .comment("Raio (em blocos) para listar mobs/entidades proximas ao jogador no look_at_target.")
+                .defineInRange("nearbyEntityRadius", 16.0, 4.0, 48.0);
+        ENABLE_SCREEN_CAPTURE = builder
+                .comment("Se true, ativa a ferramenta 'capture_player_screen' para jogadores que tiverem este mod instalado opcionalmente no cliente.")
+                .define("enableScreenCapture", true);
+        SCREEN_CAPTURE_TIMEOUT_SECONDS = builder
+                .comment("Tempo maximo (em segundos) aguardando o cliente enviar a captura de tela.")
+                .defineInRange("screenCaptureTimeoutSeconds", 12, 3, 30);
+        SCREEN_CAPTURE_MAX_WIDTH = builder
+                .comment("Largura maxima (em pixels) da captura de tela enviada pelo cliente (imagens maiores sao redimensionadas).")
+                .defineInRange("screenCaptureMaxWidth", 1024, 320, 1920);
+        SCREEN_CAPTURE_JPEG_QUALITY = builder
+                .comment("Qualidade JPEG (0.30 a 0.95) da captura de tela do cliente.")
+                .defineInRange("screenCaptureJpegQuality", 0.72, 0.30, 0.95);
+        builder.pop();
+
+        builder.comment("Ponte HTTP local para o bot de voz e imagens do Discord (memoria e ferramentas compartilhadas)").push("bridge");
+        ENABLE_BRIDGE = builder
+                .comment("Se true, inicia o servidor HTTP local para o bot do Discord (requer bridgeToken configurado ou gerado com /gemini bridge gentoken).")
+                .define("enableBridge", false);
+        BRIDGE_HOST = builder
+                .comment("Endereco local da ponte HTTP. Mantenha 127.0.0.1 para aceitar apenas conexoes do proprio PC do servidor.")
+                .define("bridgeHost", "127.0.0.1");
+        BRIDGE_PORT = builder
+                .comment("Porta TCP da ponte HTTP local.")
+                .defineInRange("bridgePort", 25585, 1024, 65535);
+        BRIDGE_TOKEN = builder
+                .comment("Token secreto compartilhado entre este mod e o bot do Discord (use '/gemini bridge gentoken' para gerar automaticamente).")
+                .define("bridgeToken", "");
+        MIRROR_DISCORD_PUBLIC_TO_MINECRAFT = builder
+                .comment("Se true, perguntas e respostas PUBLICAS feitas pelo Discord tambem aparecem no chat do Minecraft.")
+                .define("mirrorDiscordPublicToMinecraft", true);
+        DISCORD_MIRROR_PREFIX = builder
+                .comment("Tag exibida no chat do Minecraft quando uma interacao publica vem do Discord.")
+                .define("discordMirrorPrefix", "[Discord]");
         builder.pop();
 
         SPEC = builder.build();
@@ -190,9 +267,6 @@ public final class GeminiConfig {
         return !resolveApiKey().isBlank();
     }
 
-    private static final java.util.regex.Pattern MODEL_ID_PATTERN =
-            java.util.regex.Pattern.compile("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$");
-
     public static boolean isValidModelId(String modelId) {
         return modelId != null && MODEL_ID_PATTERN.matcher(modelId.trim()).matches();
     }
@@ -206,6 +280,20 @@ public final class GeminiConfig {
         MODEL.save();
         LOGGER.info("Modelo do Gemini alterado para '{}' e salvo em {}.", trimmed, CONFIG_FILE_NAME);
         return true;
+    }
+
+    public static String generateAndSaveBridgeToken() {
+        StringBuilder sb = new StringBuilder(36);
+        for (int i = 0; i < 36; i++) {
+            sb.append(TOKEN_ALPHABET.charAt(SECURE_RANDOM.nextInt(TOKEN_ALPHABET.length())));
+        }
+        String token = sb.toString();
+        BRIDGE_TOKEN.set(token);
+        BRIDGE_TOKEN.save();
+        ENABLE_BRIDGE.set(true);
+        ENABLE_BRIDGE.save();
+        LOGGER.info("Novo token da ponte HTTP do Discord gerado e bridge ativada em {}.", CONFIG_FILE_NAME);
+        return token;
     }
 
     public static boolean reloadFromDisk() {

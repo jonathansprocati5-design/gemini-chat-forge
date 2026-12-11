@@ -26,4 +26,12 @@ out/
 Thumbs.db
 *.env
 .env*
+!discord-bot/.env.example
 config/geminichat.toml
+config/geminichat-client.toml
+config/geminichat-memory.json
+config/geminichat-links.json
+
+# Discord Bot
+discord-bot/node_modules/
+

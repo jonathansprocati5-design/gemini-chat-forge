@@ -21,11 +21,30 @@ import java.util.function.BiFunction;
 
 /**
  * Lightweight Gemini REST API client using Java 17's built-in {@link HttpClient} and Gson.
- * Supports multi-turn conversation history and Function Calling with verbatim model content
- * preservation (including {@code thoughtSignature} for Gemini 3.x+ models).
+ * Supports:
+ * <ul>
+ *     <li>Multi-turn conversation history</li>
+ *     <li>Multimodal user attachments (e.g. screenshots sent on Discord)</li>
+ *     <li>Function Calling with verbatim model content preservation (including {@code thoughtSignature}
+ *     and {@code id} matching for Gemini 3.x+ models)</li>
+ *     <li>Multimodal Function Responses ({@code functionResponse.parts[].inlineData} for live Minecraft screen capture)</li>
+ * </ul>
  */
 public final class GeminiClient {
     private static final Logger LOGGER = LoggerFactory.getLogger(GeminiClient.class);
+
+    public record MediaAttachment(String mimeType, String base64Data, String displayName) {
+    }
+
+    public record ToolResult(JsonObject responseJson, List<MediaAttachment> mediaAttachments) {
+        public static ToolResult json(JsonObject responseJson) {
+            return new ToolResult(responseJson, List.of());
+        }
+
+        public static ToolResult withMedia(JsonObject responseJson, MediaAttachment... attachments) {
+            return new ToolResult(responseJson, attachments != null ? List.of(attachments) : List.of());
+        }
+    }
 
     public record RequestConfig(
             String apiKey,
@@ -61,20 +80,37 @@ public final class GeminiClient {
     }
 
     /**
-     * Sends a prompt to Gemini with optional conversation history and function-calling tools.
+     * Convenience overload for text-only requests with JSON-only tools.
      */
     public Response generateReply(
             RequestConfig config,
             List<ConversationMemory.ChatMessage> history,
             String currentUserMessage,
             JsonArray toolsSchema,
-            BiFunction<String, JsonObject, JsonObject> toolExecutor
+            BiFunction<String, JsonObject, JsonObject> jsonToolExecutor
+    ) {
+        BiFunction<String, JsonObject, ToolResult> wrapped = jsonToolExecutor != null
+                ? (name, args) -> ToolResult.json(jsonToolExecutor.apply(name, args))
+                : null;
+        return generateReplyMultimodal(config, history, currentUserMessage, List.of(), toolsSchema, wrapped);
+    }
+
+    /**
+     * Sends a prompt (optionally with images/media attachments) to Gemini with history and multimodal tools.
+     */
+    public Response generateReplyMultimodal(
+            RequestConfig config,
+            List<ConversationMemory.ChatMessage> history,
+            String currentUserMessage,
+            List<MediaAttachment> userAttachments,
+            JsonArray toolsSchema,
+            BiFunction<String, JsonObject, ToolResult> toolExecutor
     ) {
         if (config.apiKey() == null || config.apiKey().isBlank()) {
             return Response.fail("API Key do Gemini nao configurada. Edite config/geminichat.toml ou defina GEMINI_API_KEY.");
         }
 
-        JsonArray contents = buildInitialContents(history, currentUserMessage);
+        JsonArray contents = buildInitialContents(history, currentUserMessage, userAttachments);
         int maxRounds = Math.max(1, config.maxToolRounds());
         int totalToolCalls = 0;
 
@@ -121,7 +157,6 @@ public final class GeminiClient {
                 if (part.has("functionCall") && part.get("functionCall").isJsonObject()) {
                     functionCalls.add(part.getAsJsonObject("functionCall"));
                 } else if (part.has("text") && !part.get("text").isJsonNull()) {
-                    // Skip internal thinking text parts if present on reasoning models
                     boolean isThought = part.has("thought")
                             && !part.get("thought").isJsonNull()
                             && part.get("thought").getAsBoolean();
@@ -144,21 +179,51 @@ public final class GeminiClient {
 
                 for (JsonObject fnCall : functionCalls) {
                     String fnName = fnCall.has("name") ? fnCall.get("name").getAsString() : "";
+                    String fnId = fnCall.has("id") && !fnCall.get("id").isJsonNull()
+                            ? fnCall.get("id").getAsString()
+                            : null;
                     JsonObject fnArgs = fnCall.has("args") && fnCall.get("args").isJsonObject()
                             ? fnCall.getAsJsonObject("args")
                             : new JsonObject();
 
                     LOGGER.debug("Executando tool call do Gemini: {}({})", fnName, fnArgs);
-                    JsonObject fnResult = toolExecutor.apply(fnName, fnArgs);
-                    if (fnResult == null) {
-                        fnResult = new JsonObject();
-                        fnResult.addProperty("status", "ok");
-                    }
+                    ToolResult toolResult = toolExecutor.apply(fnName, fnArgs);
+                    JsonObject fnResultJson = (toolResult != null && toolResult.responseJson() != null)
+                            ? toolResult.responseJson()
+                            : defaultOkJson();
+                    List<MediaAttachment> mediaAttachments = (toolResult != null && toolResult.mediaAttachments() != null)
+                            ? toolResult.mediaAttachments()
+                            : List.of();
                     totalToolCalls++;
 
                     JsonObject fnResponse = new JsonObject();
+                    if (fnId != null && !fnId.isBlank()) {
+                        fnResponse.addProperty("id", fnId);
+                    }
                     fnResponse.addProperty("name", fnName);
-                    fnResponse.add("response", fnResult);
+                    fnResponse.add("response", fnResultJson);
+
+                    // Attach multimodal blobs inside functionResponse.parts per Gemini 3.x API spec
+                    if (!mediaAttachments.isEmpty()) {
+                        JsonArray mediaParts = new JsonArray();
+                        for (MediaAttachment media : mediaAttachments) {
+                            if (media == null || media.base64Data() == null || media.base64Data().isBlank()) {
+                                continue;
+                            }
+                            JsonObject inlineData = new JsonObject();
+                            inlineData.addProperty("mimeType", media.mimeType());
+                            inlineData.addProperty("data", media.base64Data());
+                            if (media.displayName() != null && !media.displayName().isBlank()) {
+                                inlineData.addProperty("displayName", media.displayName());
+                            }
+                            JsonObject mediaPart = new JsonObject();
+                            mediaPart.add("inlineData", inlineData);
+                            mediaParts.add(mediaPart);
+                        }
+                        if (!mediaParts.isEmpty()) {
+                            fnResponse.add("parts", mediaParts);
+                        }
+                    }
 
                     JsonObject partWrapper = new JsonObject();
                     partWrapper.add("functionResponse", fnResponse);
@@ -180,14 +245,18 @@ public final class GeminiClient {
         return Response.fail("Limite de chamadas de ferramenta atingido antes de gerar uma resposta final.");
     }
 
-    static JsonArray buildInitialContents(List<ConversationMemory.ChatMessage> history, String currentUserMessage) {
+    static JsonArray buildInitialContents(
+            List<ConversationMemory.ChatMessage> history,
+            String currentUserMessage,
+            List<MediaAttachment> userAttachments
+    ) {
         JsonArray contents = new JsonArray();
         if (history != null) {
             for (ConversationMemory.ChatMessage msg : history) {
                 contents.add(createTextTurn(msg.role(), msg.text()));
             }
         }
-        contents.add(createTextTurn("user", currentUserMessage));
+        contents.add(createUserTurn(currentUserMessage, userAttachments));
         return contents;
     }
 
@@ -226,6 +295,41 @@ public final class GeminiClient {
         parts.add(part);
         turn.add("parts", parts);
         return turn;
+    }
+
+    private static JsonObject createUserTurn(String text, List<MediaAttachment> attachments) {
+        JsonObject turn = new JsonObject();
+        turn.addProperty("role", "user");
+        JsonArray parts = new JsonArray();
+
+        if (text != null && !text.isBlank()) {
+            JsonObject textPart = new JsonObject();
+            textPart.addProperty("text", text);
+            parts.add(textPart);
+        }
+
+        if (attachments != null) {
+            for (MediaAttachment media : attachments) {
+                if (media == null || media.base64Data() == null || media.base64Data().isBlank()) {
+                    continue;
+                }
+                JsonObject inlineData = new JsonObject();
+                inlineData.addProperty("mimeType", media.mimeType());
+                inlineData.addProperty("data", media.base64Data());
+                JsonObject mediaPart = new JsonObject();
+                mediaPart.add("inlineData", inlineData);
+                parts.add(mediaPart);
+            }
+        }
+
+        turn.add("parts", parts);
+        return turn;
+    }
+
+    private static JsonObject defaultOkJson() {
+        JsonObject obj = new JsonObject();
+        obj.addProperty("status", "ok");
+        return obj;
     }
 
     private record HttpResult(boolean success, String body, String errorMessage) {

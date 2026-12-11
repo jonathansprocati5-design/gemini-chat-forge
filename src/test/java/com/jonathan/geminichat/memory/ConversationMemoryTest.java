@@ -44,4 +44,19 @@ class ConversationMemoryTest {
         assertEquals(2, memory.clear("public"));
         assertEquals(0, memory.size("public"));
     }
+
+    @Test
+    void persistsAndReloadsFromDisk(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) {
+        java.nio.file.Path file = tempDir.resolve("geminichat-memory.json");
+        ConversationMemory memory = new ConversationMemory();
+        memory.enablePersistence(file);
+        memory.appendTurn(ConversationMemory.PUBLIC_KEY, "Steve: oi", "ola Steve!", 10);
+
+        ConversationMemory reloaded = new ConversationMemory();
+        reloaded.enablePersistence(file);
+        List<ConversationMemory.ChatMessage> history = reloaded.getHistory(ConversationMemory.PUBLIC_KEY);
+        assertEquals(2, history.size());
+        assertEquals("Steve: oi", history.get(0).text());
+        assertEquals("ola Steve!", history.get(1).text());
+    }
 }

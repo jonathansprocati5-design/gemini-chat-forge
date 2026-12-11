@@ -4,15 +4,21 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.jonathan.geminichat.config.GeminiConfig;
 import com.jonathan.geminichat.context.GameContextCollector;
+import com.jonathan.geminichat.gemini.GeminiClient;
+import com.jonathan.geminichat.vision.RaycastVision;
+import com.jonathan.geminichat.vision.ScreenCaptureManager;
+import com.mojang.authlib.GameProfile;
 import net.minecraft.commands.CommandSource;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.players.ServerOpListEntry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -20,18 +26,21 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * Exposes live Forge 1.20.1 server tools to Gemini via Function Calling.
- * Every tool interacting with Minecraft runs safely on the main server thread.
+ * Exposes live Forge 1.20.1 server, vision, and OP tools to Gemini via Function Calling.
+ * Supports both in-game players and Discord users (linked online, linked offline OP, or unlinked).
  */
 public final class ServerToolExecutor {
     private static final Logger LOGGER = LoggerFactory.getLogger(ServerToolExecutor.class);
 
     private final MinecraftServer server;
-    private final UUID requesterUuid;
+    private final UUID requesterUuid; // nullable if unlinked Discord user
     private final String requesterName;
     private final boolean requesterIsOp;
     private final boolean enableOpTools;
     private final int opPermissionLevel;
+    private final boolean enableRaycastVision;
+    private final boolean enableScreenCapture;
+    private final ScreenCaptureManager screenCaptureManager;
 
     public ServerToolExecutor(
             MinecraftServer server,
@@ -39,7 +48,10 @@ public final class ServerToolExecutor {
             String requesterName,
             boolean requesterIsOp,
             boolean enableOpTools,
-            int opPermissionLevel
+            int opPermissionLevel,
+            boolean enableRaycastVision,
+            boolean enableScreenCapture,
+            ScreenCaptureManager screenCaptureManager
     ) {
         this.server = server;
         this.requesterUuid = requesterUuid;
@@ -47,15 +59,18 @@ public final class ServerToolExecutor {
         this.requesterIsOp = requesterIsOp;
         this.enableOpTools = enableOpTools;
         this.opPermissionLevel = opPermissionLevel;
+        this.enableRaycastVision = enableRaycastVision;
+        this.enableScreenCapture = enableScreenCapture;
+        this.screenCaptureManager = screenCaptureManager;
     }
 
     /**
-     * Builds the Gemini {@code tools} JSON array according to the requester's permissions.
+     * Builds the Gemini {@code tools} JSON array according to the requester's link & OP status.
      */
     public JsonArray buildToolsSchema() {
         JsonArray declarations = new JsonArray();
 
-        // Read-only tools available to all players
+        // Always-available server read-only tools
         declarations.add(declareFunction(
                 "get_online_players",
                 "Lista todos os jogadores online no servidor com dimensao, gamemode, ping e status de OP.",
@@ -68,12 +83,6 @@ public final class ServerToolExecutor {
                 emptyObjectSchema()
         ));
 
-        declarations.add(declareFunction(
-                "get_player_details",
-                "Consulta detalhes completos do jogador que fez a pergunta: posicao, bioma, dimensao, vida, fome, XP, itens nas maos, armadura, resumo do inventario e efeitos ativos.",
-                emptyObjectSchema()
-        ));
-
         JsonObject searchModsProps = new JsonObject();
         searchModsProps.add("query", stringProperty("Termo para buscar pelo ID, nome ou descricao do mod (ex: 'tacz', 'zombie', 'backpack'). Deixe vazio para listar os primeiros mods."));
         declarations.add(declareFunction(
@@ -81,6 +90,33 @@ public final class ServerToolExecutor {
                 "Busca mods instalados no servidor Forge (util para confirmar quais mods do modpack Cursed Walking estao presentes e suas versoes).",
                 objectSchema(searchModsProps)
         ));
+
+        // Player-scoped tools (available for in-game players and linked Discord players)
+        if (requesterUuid != null) {
+            declarations.add(declareFunction(
+                    "get_player_details",
+                    "Consulta detalhes completos do jogador que fez a pergunta: posicao, bioma, dimensao, vida, fome, XP, itens nas maos, armadura, resumo do inventario e efeitos ativos.",
+                    emptyObjectSchema()
+            ));
+
+            if (enableRaycastVision) {
+                declarations.add(declareFunction(
+                        "look_at_target",
+                        "Visao 3D no servidor (funciona para todos os jogadores): descobre exatamente qual bloco, mob, zumbi ou jogador esta na mira do jogador, suas propriedades/vida/distancia e lista entidades proximas ao redor.",
+                        emptyObjectSchema()
+                ));
+            }
+
+            if (enableScreenCapture && screenCaptureManager != null) {
+                JsonObject capProps = new JsonObject();
+                capProps.add("reason", stringProperty("Motivo curto para capturar a tela do Minecraft do jogador (ex: 'ver menu aberto', 'ver construcao')."));
+                declarations.add(declareFunction(
+                        "capture_player_screen",
+                        "Solicita uma captura real da janela do Minecraft do jogador (requer que o jogador tenha o mod opcional instalado no cliente e visao ativada). Use quando precisar enxergar menus, JEI, HUD, inventario visual, bancadas de mods ou construcoes.",
+                        objectSchema(capProps)
+                ));
+            }
+        }
 
         // Administrative tools strictly exposed only to OPs when enabled in config
         if (enableOpTools && requesterIsOp) {
@@ -110,43 +146,126 @@ public final class ServerToolExecutor {
     }
 
     /**
-     * Executes a Gemini function call and returns a structured JSON object response.
+     * Executes a Gemini function call and returns a structured {@link GeminiClient.ToolResult}
+     * (optionally carrying a captured JPEG screenshot for multimodal function responses).
      */
-    public JsonObject execute(String functionName, JsonObject args) {
+    public GeminiClient.ToolResult execute(String functionName, JsonObject args) {
         JsonObject safeArgs = args != null ? args : new JsonObject();
         try {
             return switch (functionName) {
-                case "get_online_players" -> runOnServerThread(() ->
-                        GameContextCollector.collectOnlinePlayersJson(server, opPermissionLevel));
+                case "get_online_players" -> GeminiClient.ToolResult.json(runOnServerThread(() ->
+                        GameContextCollector.collectOnlinePlayersJson(server, opPermissionLevel)));
 
-                case "get_server_status" -> runOnServerThread(() ->
-                        GameContextCollector.collectServerStatusJson(server));
+                case "get_server_status" -> GeminiClient.ToolResult.json(runOnServerThread(() ->
+                        GameContextCollector.collectServerStatusJson(server)));
 
-                case "get_player_details" -> runOnServerThread(() -> {
+                case "get_player_details" -> GeminiClient.ToolResult.json(runOnServerThread(() -> {
+                    if (requesterUuid == null) {
+                        return errorJson("Conta do Discord ainda nao vinculada a um jogador do Minecraft (use '/gemini link' no jogo).");
+                    }
                     ServerPlayer player = server.getPlayerList().getPlayer(requesterUuid);
                     if (player == null) {
-                        return errorJson("Jogador nao esta mais online.");
+                        return errorJson("O jogador vinculado nao esta online no servidor Minecraft no momento.");
                     }
                     return GameContextCollector.collectPlayerDetailsJson(player, opPermissionLevel);
-                });
+                }));
+
+                case "look_at_target" -> GeminiClient.ToolResult.json(executeLookAtTarget());
+
+                case "capture_player_screen" -> executeCapturePlayerScreen(safeArgs);
 
                 case "search_installed_mods" -> {
                     String query = safeArgs.has("query") && !safeArgs.get("query").isJsonNull()
                             ? safeArgs.get("query").getAsString()
                             : "";
-                    yield GameContextCollector.searchInstalledModsJson(query);
+                    yield GeminiClient.ToolResult.json(GameContextCollector.searchInstalledModsJson(query));
                 }
 
-                case "inspect_other_player" -> executeInspectOtherPlayer(safeArgs);
+                case "inspect_other_player" -> GeminiClient.ToolResult.json(executeInspectOtherPlayer(safeArgs));
 
-                case "run_server_command" -> executeRunServerCommand(safeArgs);
+                case "run_server_command" -> GeminiClient.ToolResult.json(executeRunServerCommand(safeArgs));
 
-                default -> errorJson("Ferramenta desconhecida: " + functionName);
+                default -> GeminiClient.ToolResult.json(errorJson("Ferramenta desconhecida: " + functionName));
             };
         } catch (Exception e) {
             LOGGER.warn("Erro ao executar ferramenta '{}' para {}", functionName, requesterName, e);
-            return errorJson("Erro ao executar ferramenta: " + e.getMessage());
+            return GeminiClient.ToolResult.json(errorJson("Erro ao executar ferramenta: " + e.getMessage()));
         }
+    }
+
+    private JsonObject executeLookAtTarget() {
+        if (!enableRaycastVision) {
+            return errorJson("Visao 3D (look_at_target) esta desativada na configuracao do servidor.");
+        }
+        if (requesterUuid == null) {
+            return errorJson("Conta do Discord nao vinculada a um jogador do Minecraft. Use '/gemini link' no Minecraft e '/link <codigo>' no Discord.");
+        }
+        double maxDist = GeminiConfig.RAYCAST_MAX_DISTANCE.get();
+        double nearbyRadius = GeminiConfig.NEARBY_ENTITY_RADIUS.get();
+        return runOnServerThread(() -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(requesterUuid);
+            if (player == null) {
+                return errorJson("O jogador nao esta online no servidor Minecraft neste momento.");
+            }
+            return RaycastVision.inspectPlayerView(player, maxDist, nearbyRadius);
+        });
+    }
+
+    private GeminiClient.ToolResult executeCapturePlayerScreen(JsonObject args) {
+        if (!enableScreenCapture || screenCaptureManager == null) {
+            return GeminiClient.ToolResult.json(errorJson("Captura de tela do cliente esta desativada na configuracao do servidor."));
+        }
+        if (requesterUuid == null) {
+            return GeminiClient.ToolResult.json(errorJson(
+                    "Conta do Discord nao vinculada a um jogador do Minecraft. Use '/gemini link' no jogo ou envie um print direto no chat do Discord."));
+        }
+
+        ServerPlayer onlinePlayer = getOnlinePlayerOnServerThread(requesterUuid);
+        if (onlinePlayer == null) {
+            return GeminiClient.ToolResult.json(errorJson(
+                    "O jogador nao esta online no Minecraft neste momento. Ele pode enviar um print no Discord se quiser."));
+        }
+
+        String reason = args.has("reason") && !args.get("reason").isJsonNull()
+                ? args.get("reason").getAsString()
+                : "Pergunta visual do jogador";
+
+        int maxWidth = GeminiConfig.SCREEN_CAPTURE_MAX_WIDTH.get();
+        float jpegQuality = GeminiConfig.SCREEN_CAPTURE_JPEG_QUALITY.get().floatValue();
+        int timeoutSeconds = GeminiConfig.SCREEN_CAPTURE_TIMEOUT_SECONDS.get();
+
+        ScreenCaptureManager.CaptureResult capture = screenCaptureManager.requestScreenshot(
+                onlinePlayer,
+                reason,
+                maxWidth,
+                jpegQuality,
+                timeoutSeconds
+        );
+
+        if (!capture.success()) {
+            JsonObject err = errorJson(capture.error());
+            err.addProperty("captured", false);
+            return GeminiClient.ToolResult.json(err);
+        }
+
+        String displayName = "minecraft_screen.jpg";
+        String base64Jpeg = Base64.getEncoder().encodeToString(capture.jpegBytes());
+
+        JsonObject responseJson = new JsonObject();
+        responseJson.addProperty("captured", true);
+        responseJson.addProperty("player", onlinePlayer.getGameProfile().getName());
+        responseJson.addProperty("width", capture.width());
+        responseJson.addProperty("height", capture.height());
+        JsonObject ref = new JsonObject();
+        ref.addProperty("$ref", displayName);
+        responseJson.add("screenshot", ref);
+
+        GeminiClient.MediaAttachment attachment = new GeminiClient.MediaAttachment(
+                "image/jpeg",
+                base64Jpeg,
+                displayName
+        );
+        return GeminiClient.ToolResult.withMedia(responseJson, attachment);
     }
 
     private JsonObject executeInspectOtherPlayer(JsonObject args) {
@@ -161,8 +280,7 @@ public final class ServerToolExecutor {
         }
 
         return runOnServerThread(() -> {
-            ServerPlayer requester = server.getPlayerList().getPlayer(requesterUuid);
-            if (requester == null || !requester.hasPermissions(opPermissionLevel)) {
+            if (!verifyOpPermissionOnServerThread()) {
                 return errorJson("Permissao OP nao confirmada.");
             }
             ServerPlayer target = server.getPlayerList().getPlayerByName(targetName);
@@ -193,8 +311,7 @@ public final class ServerToolExecutor {
 
         String commandToRun = validation.normalizedCommand();
         return runOnServerThread(() -> {
-            ServerPlayer requester = server.getPlayerList().getPlayer(requesterUuid);
-            if (requester == null || !requester.hasPermissions(opPermissionLevel)) {
+            if (!verifyOpPermissionOnServerThread()) {
                 return errorJson("Permissao OP nao confirmada no servidor.");
             }
 
@@ -221,7 +338,16 @@ public final class ServerToolExecutor {
                 }
             };
 
-            CommandSourceStack stack = requester.createCommandSourceStack().withSource(capturingSource);
+            ServerPlayer onlineRequester = requesterUuid != null
+                    ? server.getPlayerList().getPlayer(requesterUuid)
+                    : null;
+
+            CommandSourceStack stack = onlineRequester != null
+                    ? onlineRequester.createCommandSourceStack().withSource(capturingSource)
+                    : server.createCommandSourceStack()
+                            .withPermission(opPermissionLevel)
+                            .withSource(capturingSource);
+
             LOGGER.info("[Gemini OP Tool] {} executou via Gemini: /{}", requesterName, commandToRun);
 
             server.getCommands().performPrefixedCommand(stack, commandToRun);
@@ -236,6 +362,36 @@ public final class ServerToolExecutor {
             result.add("output", lines);
             return result;
         });
+    }
+
+    private boolean verifyOpPermissionOnServerThread() {
+        if (requesterUuid == null) {
+            return false;
+        }
+        ServerPlayer online = server.getPlayerList().getPlayer(requesterUuid);
+        if (online != null) {
+            return online.hasPermissions(opPermissionLevel);
+        }
+        return isOfflineOp(server, requesterUuid, requesterName, opPermissionLevel);
+    }
+
+    public static boolean isOfflineOp(MinecraftServer server, UUID uuid, String name, int requiredLevel) {
+        if (server == null || uuid == null) {
+            return false;
+        }
+        GameProfile profile = new GameProfile(uuid, name != null ? name : uuid.toString());
+        ServerOpListEntry entry = server.getPlayerList().getOps().get(profile);
+        return entry != null && entry.getLevel() >= requiredLevel;
+    }
+
+    private ServerPlayer getOnlinePlayerOnServerThread(UUID uuid) {
+        CompletableFuture<ServerPlayer> future = new CompletableFuture<>();
+        server.execute(() -> future.complete(server.getPlayerList().getPlayer(uuid)));
+        try {
+            return future.get(5, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private JsonObject runOnServerThread(Supplier<JsonObject> supplier) {
