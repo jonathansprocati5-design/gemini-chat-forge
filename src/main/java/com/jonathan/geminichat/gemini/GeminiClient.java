@@ -53,8 +53,20 @@ public final class GeminiClient {
             String systemPrompt,
             int timeoutSeconds,
             int maxOutputTokens,
-            int maxToolRounds
+            int maxToolRounds,
+            String thinkingLevel
     ) {
+        public RequestConfig(
+                String apiKey,
+                String model,
+                String apiBaseUrl,
+                String systemPrompt,
+                int timeoutSeconds,
+                int maxOutputTokens,
+                int maxToolRounds
+        ) {
+            this(apiKey, model, apiBaseUrl, systemPrompt, timeoutSeconds, maxOutputTokens, maxToolRounds, "FAST");
+        }
     }
 
     public record Response(boolean success, String text, String errorMessage, int toolCallsExecuted) {
@@ -281,9 +293,48 @@ public final class GeminiClient {
 
         JsonObject genConfig = new JsonObject();
         genConfig.addProperty("maxOutputTokens", config.maxOutputTokens());
+        String resolvedThinking = resolveThinkingLevel(config.model(), config.thinkingLevel());
+        if (resolvedThinking != null) {
+            JsonObject thinkingConfig = new JsonObject();
+            thinkingConfig.addProperty("thinkingLevel", resolvedThinking);
+            genConfig.add("thinkingConfig", thinkingConfig);
+        }
         payload.add("generationConfig", genConfig);
 
         return payload;
+    }
+
+    /**
+     * Resolves configured thinking level to an API-valid uppercase ThinkingLevel enum
+     * (or {@code null} to use the model's server default).
+     * {@code FAST} maps to {@code MINIMAL} on Gemini 3.5/3.1/3.6 Flash models and {@code LOW}
+     * on models like {@code gemini-3.8-flash} / Gemini 4 that don't support {@code MINIMAL}.
+     */
+    static String resolveThinkingLevel(String model, String configuredLevel) {
+        if (configuredLevel == null || configuredLevel.isBlank()) {
+            return null;
+        }
+        String level = configuredLevel.trim().toUpperCase(java.util.Locale.ROOT);
+        if ("DEFAULT".equals(level) || "AUTO".equals(level)) {
+            return null;
+        }
+        String m = model != null ? model.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        boolean supportsThinkingLevel = m.startsWith("gemini-3") || m.startsWith("gemini-4");
+        if (!supportsThinkingLevel) {
+            return null;
+        }
+        boolean supportsMinimal = m.contains("flash-lite") || m.startsWith("gemini-3.6-flash") || m.startsWith("gemini-3-flash");
+
+        if ("FAST".equals(level)) {
+            return supportsMinimal ? "MINIMAL" : "LOW";
+        }
+        if ("MINIMAL".equals(level) && !supportsMinimal) {
+            return "LOW";
+        }
+        if ("MINIMAL".equals(level) || "LOW".equals(level) || "MEDIUM".equals(level) || "HIGH".equals(level)) {
+            return level;
+        }
+        return null;
     }
 
     private static JsonObject createTextTurn(String role, String text) {

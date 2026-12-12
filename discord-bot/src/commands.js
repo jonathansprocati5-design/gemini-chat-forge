@@ -1,10 +1,54 @@
-import { REST, Routes, SlashCommandBuilder } from 'discord.js';
+import { ActionRowBuilder, ButtonBuilder, ButtonStyle, REST, Routes, SlashCommandBuilder } from 'discord.js';
+
+export const PANEL_BUTTON_IDS = {
+  PTT_PUBLIC: 'gemini_ptt_public',
+  PTT_PRIVATE: 'gemini_ptt_private',
+  TTS_STOP: 'gemini_tts_stop',
+  MUSIC_TOGGLE: 'gemini_music_toggle',
+  MUSIC_SKIP: 'gemini_music_skip',
+};
+
+/**
+ * Builds the interactive Discord button bar posted on /join (and /voice-mode ptt)
+ * so players can talk to Gemini on demand without the bot capturing casual call chatter.
+ */
+export function buildVoiceControlPanel() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(PANEL_BUTTON_IDS.PTT_PUBLIC)
+      .setLabel('🎙️ Falar com Gemini')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder()
+      .setCustomId(PANEL_BUTTON_IDS.PTT_PRIVATE)
+      .setLabel('🔒 Falar Privado')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(PANEL_BUTTON_IDS.TTS_STOP)
+      .setLabel('⏹️ Parar Fala')
+      .setStyle(ButtonStyle.Danger),
+    new ButtonBuilder()
+      .setCustomId(PANEL_BUTTON_IDS.MUSIC_TOGGLE)
+      .setLabel('⏯️ Música')
+      .setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder()
+      .setCustomId(PANEL_BUTTON_IDS.MUSIC_SKIP)
+      .setLabel('⏭️ Pular')
+      .setStyle(ButtonStyle.Secondary)
+  );
+}
 
 export function buildSlashCommands() {
   return [
     new SlashCommandBuilder()
       .setName('join')
-      .setDescription('Faz o Gemini entrar na sua call de voz e comecar a ouvir.'),
+      .setDescription('Faz o Gemini entrar na sua call de voz e abre o painel com botao de falar.'),
+
+    new SlashCommandBuilder()
+      .setName('falar')
+      .setDescription('Abre o microfone do Gemini apenas para sua proxima frase (sem capturar conversa normal).')
+      .addBooleanOption((opt) =>
+        opt.setName('privado').setDescription('Se true, responde apenas na sua DM sem falar na call')
+      ),
 
     new SlashCommandBuilder()
       .setName('leave')
@@ -54,14 +98,15 @@ export function buildSlashCommands() {
 
     new SlashCommandBuilder()
       .setName('voice-mode')
-      .setDescription('Escolhe como o Gemini ativa na call de voz.')
+      .setDescription('Escolhe como o Gemini escuta na call de voz.')
       .addStringOption((opt) =>
         opt
           .setName('modo')
-          .setDescription('Palavra-chave ("Gemini...") ou ouvir tudo')
+          .setDescription('Botao/falar (recomendado), palavra-chave ou sempre ouvindo')
           .setRequired(true)
           .addChoices(
-            { name: 'Palavra-chave (dizer "Gemini...")', value: 'wakeword' },
+            { name: 'Botao / /falar — nao captura conversa normal (Recomendado)', value: 'ptt' },
+            { name: 'Palavra-chave (ouve toda fala para procurar "Gemini")', value: 'wakeword' },
             { name: 'Sempre ouvindo na call', value: 'always' }
           )
       ),

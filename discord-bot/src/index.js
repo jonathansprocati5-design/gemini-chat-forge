@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { Client, Events, GatewayIntentBits, MessageFlags } from 'discord.js';
 import { BridgeClient } from './bridgeClient.js';
-import { registerSlashCommands } from './commands.js';
+import { PANEL_BUTTON_IDS, buildVoiceControlPanel, registerSlashCommands } from './commands.js';
 import { loadConfig, validateConfig } from './config.js';
 import { GeminiAudioClient } from './geminiAudio.js';
 import { MusicManager, checkBinaryAvailable, formatDuration } from './musicManager.js';
@@ -20,6 +20,17 @@ import { parseDiscordTextTrigger } from './wakeword.js';
 const SUPPORTED_IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
 const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_IMAGES_PER_MESSAGE = 4;
+
+function formatVoiceModeLabel(mode, wakeWords) {
+  if (mode === 'ptt') {
+    return 'Botao / /falar (nao captura conversa normal)';
+  }
+  if (mode === 'always') {
+    return 'Sempre ouvindo na call';
+  }
+  const preview = (wakeWords || ['gemini']).slice(0, 6).join(', ');
+  return `Palavra-chave (${preview})`;
+}
 
 async function downloadImageAttachments(attachmentsCollection) {
   const results = [];
@@ -122,6 +133,51 @@ async function main() {
     ],
   });
 
+  async function armUserForVoice(interaction, isPrivate) {
+    const voiceChannel = interaction.member?.voice?.channel;
+    if (!voiceChannel) {
+      await interaction.reply({
+        content: 'Entre em um canal de voz primeiro para falar com o Gemini!',
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    const existing = voiceManager.getSession(interaction.guildId);
+    if (existing && existing.voiceChannel.id !== voiceChannel.id) {
+      await interaction.reply({
+        content: `O Gemini esta na call **${existing.voiceChannel.name}**. Entre la ou use \`/join\` na sua call!`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+
+    let deferred = false;
+    if (!existing) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      deferred = true;
+      await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
+    }
+
+    const armed = voiceManager.armUserForSingleUtterance(interaction.guildId, interaction.user.id, {
+      visibility: isPrivate ? 'PRIVATE' : 'PUBLIC',
+      timeoutMs: config.voicePttTimeoutMs,
+    });
+
+    const secs = Math.round((armed.timeoutMs || config.voicePttTimeoutMs) / 1000);
+    const msg = armed.armed
+      ? isPrivate
+        ? `🔒 **Pode falar no privado agora!** Estou ouvindo só você pelos próximos **${secs}s** (1 frase) — vou responder na sua DM.`
+        : `🎙️ **Pode falar agora!** Estou ouvindo só você pelos próximos **${secs}s** (1 frase).`
+      : `❌ ${armed.reason || 'Nao foi possivel abrir o microfone agora.'}`;
+
+    if (deferred) {
+      await interaction.editReply(msg);
+    } else {
+      await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral });
+    }
+  }
+
   client.once(Events.ClientReady, async (readyClient) => {
     console.log(`[Discord] Bot logado como ${readyClient.user.tag}`);
     voiceManager.addWakeWord(readyClient.user.username);
@@ -160,7 +216,7 @@ async function main() {
     }
   });
 
-  // Handle Slash Commands & Autocomplete
+  // Handle Slash Commands, Autocomplete & Interactive Voice Control Panel Buttons
   client.on(Events.InteractionCreate, async (interaction) => {
     if (interaction.isAutocomplete()) {
       if (interaction.commandName === 'voice') {
@@ -169,6 +225,62 @@ async function main() {
           await interaction.respond(getVoiceAutocompleteChoices(focused.value)).catch(() => {});
         } else if (focused.name === 'estilo') {
           await interaction.respond(getStyleAutocompleteChoices(focused.value)).catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (interaction.isButton()) {
+      try {
+        if (interaction.customId === PANEL_BUTTON_IDS.PTT_PUBLIC) {
+          await armUserForVoice(interaction, false);
+          return;
+        }
+        if (interaction.customId === PANEL_BUTTON_IDS.PTT_PRIVATE) {
+          await armUserForVoice(interaction, true);
+          return;
+        }
+        if (interaction.customId === PANEL_BUTTON_IDS.TTS_STOP) {
+          const stopped = voiceManager.stopSpeaking(interaction.guildId);
+          await interaction.reply({
+            content: stopped ? '⏹️ Fala do Gemini interrompida.' : 'O Gemini nao estava falando no momento.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        if (interaction.customId === PANEL_BUTTON_IDS.MUSIC_TOGGLE) {
+          const snap = musicManager.getQueueSnapshot(interaction.guildId);
+          if (!snap.currentTrack) {
+            await interaction.reply({
+              content: 'Nenhuma musica tocando no momento. Use `/play <musica>`.',
+              flags: MessageFlags.Ephemeral,
+            });
+            return;
+          }
+          if (snap.paused) {
+            musicManager.resume(interaction.guildId);
+            await interaction.reply({ content: '▶️ Musica retomada.', flags: MessageFlags.Ephemeral });
+          } else {
+            musicManager.pause(interaction.guildId);
+            await interaction.reply({ content: '⏸️ Musica pausada.', flags: MessageFlags.Ephemeral });
+          }
+          return;
+        }
+        if (interaction.customId === PANEL_BUTTON_IDS.MUSIC_SKIP) {
+          const skipped = musicManager.skip(interaction.guildId);
+          await interaction.reply({
+            content: skipped ? `⏭️ Musica pulada: **${skipped.title}**.` : 'Nenhuma musica tocando para pular.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+      } catch (err) {
+        console.error('[Discord] Erro no botao do painel de voz:', err);
+        const msg = `❌ Erro no botao: ${err.message}`;
+        if (interaction.deferred || interaction.replied) {
+          await interaction.editReply(msg).catch(() => {});
+        } else {
+          await interaction.reply({ content: msg, flags: MessageFlags.Ephemeral }).catch(() => {});
         }
       }
       return;
@@ -189,13 +301,24 @@ async function main() {
         }
         await interaction.deferReply();
         await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
-        const modeDesc =
-          voiceManager.voiceMode === 'wakeword'
-            ? `palavra-chave (${voiceManager.wakeWords.join(', ')})`
-            : 'sempre ouvindo';
-        await interaction.editReply(
-          `🎙️ Conectado em **${voiceChannel.name}**! Modo: **${modeDesc}** | Voz (TTS): **${voiceManager.ttsEnabled ? 'ON' : 'OFF'}** | Use \`/play\` ou diga *"Gemini, toca..."* para musica online.`
-        );
+        const modeDesc = formatVoiceModeLabel(voiceManager.voiceMode, voiceManager.wakeWords);
+        const hint =
+          voiceManager.voiceMode === 'ptt'
+            ? 'Clique em **🎙️ Falar com Gemini** abaixo (ou use `/falar`) quando quiser perguntar algo — sua conversa normal na call **não** será capturada!'
+            : 'Use os botões abaixo, `/play <musica>` ou chame o Gemini por voz.';
+        await interaction.editReply({
+          content:
+            `🎙️ Conectado em **${voiceChannel.name}**!\n` +
+            `- **Modo:** ${modeDesc} | **Voz (TTS):** ${voiceManager.ttsEnabled ? 'ON' : 'OFF'}\n` +
+            `- ${hint}`,
+          components: [buildVoiceControlPanel()],
+        });
+        return;
+      }
+
+      if (commandName === 'falar') {
+        const isPrivate = interaction.options.getBoolean('privado') || false;
+        await armUserForVoice(interaction, isPrivate);
         return;
       }
 
@@ -284,7 +407,7 @@ async function main() {
       if (commandName === 'queue') {
         const snap = musicManager.getQueueSnapshot(interaction.guildId);
         if (!snap.currentTrack && snap.queue.length === 0) {
-          await interaction.reply('🎵 A fila de musicas esta vazia. Use `/play <musica>` ou diga *"Gemini, toca..."* na call!');
+          await interaction.reply('🎵 A fila de musicas esta vazia. Use `/play <musica>` ou clique em **Falar com Gemini** e diga *"toca..."*!');
           return;
         }
         const lines = [];
@@ -310,9 +433,11 @@ async function main() {
       if (commandName === 'voice-mode') {
         const mode = interaction.options.getString('modo', true);
         voiceManager.setVoiceMode(mode);
-        await interaction.reply(
-          `🎚️ Modo de voz alterado para: **${mode === 'always' ? 'Sempre ouvindo' : `Palavra-chave (${config.wakeWords.join(', ')})`}**.`
-        );
+        const label = formatVoiceModeLabel(voiceManager.voiceMode, voiceManager.wakeWords);
+        await interaction.reply({
+          content: `🎚️ Modo de voz alterado para: **${label}**.`,
+          components: voiceManager.voiceMode === 'ptt' ? [buildVoiceControlPanel()] : [],
+        });
         return;
       }
 
@@ -336,11 +461,13 @@ async function main() {
 
         if (sub === 'status') {
           const cur = audioClient.getVoiceSettings();
+          const fallbackNote =
+            cur.ttsModel !== cur.configuredTtsModel ? ` *(fallback automático de \`${cur.configuredTtsModel}\`)*` : '';
           await interaction.reply({
             content: [
               `🗣️ **Voz atual do Gemini:** \`${cur.ttsVoice}\``,
               `🎭 **Tom/Estilo atual:** ${cur.ttsStyle ? `\`${cur.ttsStyle}\`` : '*padrao (neutro)*'}`,
-              `🤖 **Modelo TTS:** \`${cur.ttsModel}\``,
+              `🤖 **Modelo TTS ativo:** \`${cur.ttsModel}\`${fallbackNote}`,
               `🔊 **TTS na call:** ${voiceManager.ttsEnabled ? 'ATIVADO' : 'DESATIVADO'}`,
             ].join('\n'),
             flags: MessageFlags.Ephemeral,
@@ -563,7 +690,7 @@ async function main() {
 
     if (!parsed.prompt && !hasImageAttachments) {
       await message.reply(
-        'Use `@gemini-public <pergunta>`, `@gemini-private <pergunta>`, `/play <musica>`, ou envie um print junto com sua pergunta!'
+        'Use `@gemini-public <pergunta>`, `@gemini-private <pergunta>`, `/falar`, `/play <musica>`, ou envie um print junto com sua pergunta!'
       );
       return;
     }

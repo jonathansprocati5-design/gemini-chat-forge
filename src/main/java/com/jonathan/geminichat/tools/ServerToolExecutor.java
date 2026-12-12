@@ -65,41 +65,60 @@ public final class ServerToolExecutor {
     }
 
     /**
-     * Builds the Gemini {@code tools} JSON array according to the requester's link & OP status.
+     * Builds the full Gemini {@code tools} JSON array according to the requester's link & OP status.
      */
     public JsonArray buildToolsSchema() {
+        return buildToolsSchema(null);
+    }
+
+    /**
+     * Builds a minimal Gemini {@code tools} JSON array containing ONLY the tools relevant
+     * to the user's request (or {@code null} when no tools are needed).
+     */
+    public JsonArray buildToolsSchema(GameQueryDetector.Detection filter) {
+        if (filter != null && !filter.needsAnyTool()) {
+            return null;
+        }
+
+        boolean includeGameInfo = filter == null || filter.needsGameInfo();
+        boolean includeVision = filter == null || filter.needsVision();
+        boolean includeScreen = filter == null || filter.needsScreenCapture();
+        boolean includeOp = filter == null || filter.needsOpAction();
+
         JsonArray declarations = new JsonArray();
 
-        // Always-available server read-only tools
-        declarations.add(declareFunction(
-                "get_online_players",
-                "Lista todos os jogadores online no servidor com dimensao, gamemode, ping e status de OP.",
-                emptyObjectSchema()
-        ));
-
-        declarations.add(declareFunction(
-                "get_server_status",
-                "Retorna o status atual do servidor: TPS estimado, MSPT, versao do Minecraft, quantidade de mods carregados, dia, horario e clima.",
-                emptyObjectSchema()
-        ));
-
-        JsonObject searchModsProps = new JsonObject();
-        searchModsProps.add("query", stringProperty("Termo para buscar pelo ID, nome ou descricao do mod (ex: 'tacz', 'zombie', 'backpack'). Deixe vazio para listar os primeiros mods."));
-        declarations.add(declareFunction(
-                "search_installed_mods",
-                "Busca mods instalados no servidor Forge (util para confirmar quais mods do modpack Cursed Walking estao presentes e suas versoes).",
-                objectSchema(searchModsProps)
-        ));
-
-        // Player-scoped tools (available for in-game players and linked Discord players)
-        if (requesterUuid != null) {
+        if (includeGameInfo) {
             declarations.add(declareFunction(
-                    "get_player_details",
-                    "Consulta detalhes completos do jogador que fez a pergunta: posicao, bioma, dimensao, vida, fome, XP, itens nas maos, armadura, resumo do inventario e efeitos ativos.",
+                    "get_online_players",
+                    "Lista todos os jogadores online no servidor com dimensao, gamemode, ping e status de OP.",
                     emptyObjectSchema()
             ));
 
-            if (enableRaycastVision) {
+            declarations.add(declareFunction(
+                    "get_server_status",
+                    "Retorna o status atual do servidor: TPS estimado, MSPT, versao do Minecraft, quantidade de mods carregados, dia, horario e clima.",
+                    emptyObjectSchema()
+            ));
+
+            JsonObject searchModsProps = new JsonObject();
+            searchModsProps.add("query", stringProperty("Termo para buscar pelo ID, nome ou descricao do mod (ex: 'tacz', 'zombie', 'backpack'). Deixe vazio para listar os primeiros mods."));
+            declarations.add(declareFunction(
+                    "search_installed_mods",
+                    "Busca mods instalados no servidor Forge (util para confirmar quais mods do modpack Cursed Walking estao presentes e suas versoes).",
+                    objectSchema(searchModsProps)
+            ));
+        }
+
+        if (requesterUuid != null) {
+            if (includeGameInfo) {
+                declarations.add(declareFunction(
+                        "get_player_details",
+                        "Consulta detalhes completos do jogador que fez a pergunta: posicao, bioma, dimensao, vida, fome, XP, itens nas maos, armadura, resumo do inventario e efeitos ativos.",
+                        emptyObjectSchema()
+                ));
+            }
+
+            if (includeVision && enableRaycastVision) {
                 declarations.add(declareFunction(
                         "look_at_target",
                         "Visao 3D no servidor (funciona para todos os jogadores): descobre exatamente qual bloco, mob, zumbi ou jogador esta na mira do jogador, suas propriedades/vida/distancia e lista entidades proximas ao redor.",
@@ -107,7 +126,7 @@ public final class ServerToolExecutor {
                 ));
             }
 
-            if (enableScreenCapture && screenCaptureManager != null) {
+            if (includeScreen && enableScreenCapture && screenCaptureManager != null) {
                 JsonObject capProps = new JsonObject();
                 capProps.add("reason", stringProperty("Motivo curto para capturar a tela do Minecraft do jogador (ex: 'ver menu aberto', 'ver construcao')."));
                 declarations.add(declareFunction(
@@ -118,8 +137,7 @@ public final class ServerToolExecutor {
             }
         }
 
-        // Administrative tools strictly exposed only to OPs when enabled in config
-        if (enableOpTools && requesterIsOp) {
+        if (includeOp && enableOpTools && requesterIsOp) {
             JsonObject inspectProps = new JsonObject();
             inspectProps.add("player_name", stringProperty("Nome exato do jogador online a inspecionar."));
             declarations.add(declareFunction(
@@ -135,6 +153,10 @@ public final class ServerToolExecutor {
                     "[APENAS OP] Executa um comando no servidor Minecraft com as permissoes do jogador OP que fez o pedido e retorna a saida do comando. So use quando o OP pedir explicitamente uma acao.",
                     objectSchema(cmdProps, "command")
             ));
+        }
+
+        if (declarations.isEmpty()) {
+            return null;
         }
 
         JsonObject toolWrapper = new JsonObject();

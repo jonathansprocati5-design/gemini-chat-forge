@@ -1,5 +1,5 @@
 /**
- * Accent-insensitive wake-word & Discord chat trigger parser.
+ * Accent-insensitive wake-word, Push-to-Talk & Discord chat trigger parser.
  */
 
 export function stripAccents(text) {
@@ -13,12 +13,12 @@ export function stripAccents(text) {
  *
  * @param {string} rawTranscript
  * @param {string[]} wakeWords
- * @param {'wakeword'|'always'} voiceMode
+ * @param {'ptt'|'wakeword'|'always'} voiceMode
  * @returns {{ triggered: boolean, prompt: string, visibility: 'PUBLIC'|'PRIVATE' }}
  */
 export function parseVoiceTranscript(rawTranscript, wakeWords = ['gemini'], voiceMode = 'wakeword') {
   const cleaned = String(rawTranscript || '').trim();
-  if (!cleaned || /^vazio\.?$/i.test(stripAccents(cleaned))) {
+  if (!cleaned || /^v\s*a\s*z\s*i\s*o\.?$/i.test(stripAccents(cleaned))) {
     return { triggered: false, prompt: '', visibility: 'PUBLIC' };
   }
 
@@ -52,6 +52,20 @@ export function parseVoiceTranscript(rawTranscript, wakeWords = ['gemini'], voic
     const afterWake = cleaned.slice(matchedIndex + matchedLength).replace(/^[\s,.:;!?-]+/, '').trim();
     const beforeWake = cleaned.slice(0, matchedIndex).replace(/[\s,.:;!?-]+$/, '').trim();
     remainder = afterWake || beforeWake;
+  } else if (voiceMode === 'ptt') {
+    // In Push-to-Talk mode, any speech triggers; if the user still starts with a wakeword ("Gemini, ..."), strip it cleanly
+    for (const rawWord of wakeWords) {
+      const word = stripAccents(rawWord).toLowerCase().trim();
+      if (!word) continue;
+      const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const leadingRegex = new RegExp(`^(?:ei\\s+|oi\\s+|ola\\s+)?${escaped}[\\s,.:;!?-]+(.+)$`, 'i');
+      const match = leadingRegex.exec(normalized);
+      if (match && match[1].trim()) {
+        const prefixLen = cleaned.length - match[1].length;
+        remainder = cleaned.slice(prefixLen).trim();
+        break;
+      }
+    }
   }
 
   let visibility = 'PUBLIC';

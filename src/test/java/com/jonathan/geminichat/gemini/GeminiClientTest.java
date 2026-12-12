@@ -247,4 +247,31 @@ class GeminiClientTest {
             server.stop(0);
         }
     }
+
+    @Test
+    void resolvesThinkingLevelPerModelAndSerializesInPayload() {
+        assertEquals("MINIMAL", GeminiClient.resolveThinkingLevel("gemini-3.5-flash-lite", "FAST"));
+        assertEquals("MINIMAL", GeminiClient.resolveThinkingLevel("gemini-3.6-flash", "FAST"));
+        assertEquals("LOW", GeminiClient.resolveThinkingLevel("gemini-3.8-flash", "FAST"));
+        assertEquals("LOW", GeminiClient.resolveThinkingLevel("gemini-3.8-flash", "MINIMAL"));
+        assertEquals("MEDIUM", GeminiClient.resolveThinkingLevel("gemini-3.8-flash", "medium"));
+        assertNull(GeminiClient.resolveThinkingLevel("gemini-2.5-flash", "FAST"));
+        assertNull(GeminiClient.resolveThinkingLevel("gemini-3.5-flash-lite", "DEFAULT"));
+
+        GeminiClient.RequestConfig fastCfg = new GeminiClient.RequestConfig(
+                "key", "gemini-3.5-flash-lite", "http://localhost", "sys", 10, 384, 3, "FAST"
+        );
+        JsonObject payload = GeminiClient.buildPayload(fastCfg, new JsonArray(), null);
+        assertFalse(payload.has("tools"));
+        assertEquals("MINIMAL", payload.getAsJsonObject("generationConfig")
+                .getAsJsonObject("thinkingConfig")
+                .get("thinkingLevel").getAsString());
+
+        GeminiClient.RequestConfig defaultCfg = new GeminiClient.RequestConfig(
+                "key", "gemini-3.5-flash-lite", "http://localhost", "sys", 10, 384, 3, "DEFAULT"
+        );
+        JsonObject defaultPayload = GeminiClient.buildPayload(defaultCfg, new JsonArray(), null);
+        assertFalse(defaultPayload.getAsJsonObject("generationConfig").has("thinkingConfig"));
+    }
 }
+

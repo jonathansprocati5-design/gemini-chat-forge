@@ -30,6 +30,7 @@ public final class GeminiConfig {
     // API settings
     public static final ForgeConfigSpec.ConfigValue<String> API_KEY;
     public static final ForgeConfigSpec.ConfigValue<String> MODEL;
+    public static final ForgeConfigSpec.ConfigValue<String> THINKING_LEVEL;
     public static final ForgeConfigSpec.ConfigValue<String> API_BASE_URL;
     public static final ForgeConfigSpec.IntValue REQUEST_TIMEOUT_SECONDS;
     public static final ForgeConfigSpec.IntValue MAX_OUTPUT_TOKENS;
@@ -53,6 +54,7 @@ public final class GeminiConfig {
 
     // Context & persona
     public static final ForgeConfigSpec.BooleanValue INCLUDE_PLAYER_CONTEXT;
+    public static final ForgeConfigSpec.BooleanValue ON_DEMAND_TOOLS_ONLY;
     public static final ForgeConfigSpec.ConfigValue<String> SYSTEM_PROMPT;
 
     // Function calling / tools & OP controls
@@ -82,17 +84,12 @@ public final class GeminiConfig {
     private static final String DEFAULT_SYSTEM_PROMPT =
             "Voce e o assistente Gemini integrado a um servidor de Minecraft Forge 1.20.1 "
                     + "rodando o modpack Cursed Walking (apocalipse zumbi com armas de fogo, hordas, "
-                    + "sobrevivencia, mochilas e mods variados), alem de poder conversar via Discord (voz e texto). "
+                    + "sobrevivencia, mochilas e mods variados), alem de conversar via Discord (voz e texto). "
                     + "Responda sempre em portugues do Brasil (a menos que o jogador escreva em outro idioma), "
-                    + "de forma direta, amigavel e concisa, ideal para ler no chat do Minecraft ou ouvir por voz. "
-                    + "Evite markdown pesado (tabelas, blocos de codigo grandes, listas enormes). "
-                    + "Use as ferramentas disponiveis quando precisar consultar jogadores online, status do servidor, "
-                    + "inventario/item do jogador ou mods instalados. "
-                    + "Quando o jogador fizer perguntas sobre o que esta vendo no mundo (bloco, mob, construcao, inimigos por perto), "
-                    + "use 'look_at_target'. Quando precisar ver menus, interfaces de mods, HUD, receitas ou a imagem real da tela "
-                    + "do jogador, use 'capture_player_screen' (se o cliente do jogador nao tiver o mod opcional instalado, "
-                    + "use 'look_at_target' e avise gentilmente). "
-                    + "So execute comandos de servidor se o jogador for OP e pedir explicitamente uma acao.";
+                    + "de forma BEM curta, natural, amigavel e direta (1 a 3 frases curtas), ideal para ler no chat ou ouvir por voz. "
+                    + "Evite markdown pesado (tabelas, blocos de codigo, listas longas). "
+                    + "NAO consulte dados do servidor, inventario, visao ou comandos em conversas casuais: "
+                    + "so use ferramentas quando o jogador pedir explicitamente informacoes do jogo, visao/tela ou acoes de OP.";
 
     private static final List<String> DEFAULT_BLOCKED_COMMANDS = Arrays.asList(
             "stop",
@@ -117,6 +114,9 @@ public final class GeminiConfig {
         MODEL = builder
                 .comment("Modelo do Gemini a ser usado. Exemplos: gemini-3.5-flash-lite (rapido e economico), gemini-3.8-flash (mais inteligente).")
                 .define("model", "gemini-3.5-flash-lite");
+        THINKING_LEVEL = builder
+                .comment("Nivel de raciocinio do Gemini: FAST (padrao — usa MINIMAL no 3.5-flash-lite e LOW no 3.8-flash para respostas rapidas), MINIMAL, LOW, MEDIUM, HIGH ou DEFAULT.")
+                .define("thinkingLevel", "FAST");
         API_BASE_URL = builder
                 .comment("URL base da API Gemini (nao altere a menos que use proxy/endpoint customizado).")
                 .define("apiBaseUrl", "https://generativelanguage.googleapis.com/v1beta");
@@ -125,7 +125,7 @@ public final class GeminiConfig {
                 .defineInRange("requestTimeoutSeconds", 30, 5, 120);
         MAX_OUTPUT_TOKENS = builder
                 .comment("Limite maximo de tokens de saida por resposta do Gemini.")
-                .defineInRange("maxOutputTokens", 512, 64, 4096);
+                .defineInRange("maxOutputTokens", 384, 64, 4096);
         builder.pop();
 
         builder.comment("Configuracoes de chat e gatilhos").push("chat");
@@ -167,7 +167,7 @@ public final class GeminiConfig {
                 .define("opBypassCooldown", true);
         MEMORY_MAX_MESSAGES = builder
                 .comment("Quantidade maxima de mensagens guardadas na memoria por conversa (0 desativa memoria).")
-                .defineInRange("memoryMaxMessages", 16, 0, 100);
+                .defineInRange("memoryMaxMessages", 12, 0, 100);
         PERSIST_MEMORY = builder
                 .comment("Se true, salva o historico de conversas em config/geminichat-memory.json para sobreviver a reinicios do servidor.")
                 .define("persistMemory", true);
@@ -175,8 +175,11 @@ public final class GeminiConfig {
 
         builder.comment("Contexto do jogo e personalidade do assistente").push("context");
         INCLUDE_PLAYER_CONTEXT = builder
-                .comment("Se true, envia automaticamente o contexto do jogador (bioma, dimensao, vida, item na mao, horario/clima, jogadores online).")
-                .define("includePlayerContext", true);
+                .comment("Se true (e onDemandToolsOnly = false), envia automaticamente o contexto completo do jogador em toda mensagem. Recomendado: false (consultas apenas quando solicitado).")
+                .define("includePlayerContext", false);
+        ON_DEMAND_TOOLS_ONLY = builder
+                .comment("Se true (recomendado), consultas pesadas ao mundo/servidor e ferramentas so sao ativadas quando o jogador pedir explicitamente algo sobre o jogo, visao ou comandos.")
+                .define("onDemandToolsOnly", true);
         SYSTEM_PROMPT = builder
                 .comment("Instrucao de sistema (personalidade, regras do servidor e informacoes do modpack).")
                 .define("systemPrompt", DEFAULT_SYSTEM_PROMPT);

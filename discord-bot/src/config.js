@@ -16,8 +16,8 @@ export function loadConfig(env = process.env) {
     .map((w) => w.trim().toLowerCase())
     .filter(Boolean);
 
-  const voiceModeRaw = String(env.VOICE_MODE || 'wakeword').trim().toLowerCase();
-  const voiceMode = voiceModeRaw === 'always' ? 'always' : 'wakeword';
+  const voiceModeRaw = String(env.VOICE_MODE || 'ptt').trim().toLowerCase();
+  const voiceMode = ['ptt', 'wakeword', 'always'].includes(voiceModeRaw) ? voiceModeRaw : 'ptt';
 
   return {
     discordToken: String(env.DISCORD_TOKEN || '').trim(),
@@ -32,10 +32,12 @@ export function loadConfig(env = process.env) {
     bridgeToken: String(env.BRIDGE_TOKEN || '').trim(),
     voiceMode,
     wakeWords: wakeWords.length > 0 ? wakeWords : ['gemini', 'gemino'],
-    voiceSilenceMs: Math.max(400, parseIntSafe(env.VOICE_SILENCE_MS, 900)),
+    voiceSilenceMs: Math.max(350, parseIntSafe(env.VOICE_SILENCE_MS, 650)),
     voiceMinSpeechMs: Math.max(200, parseIntSafe(env.VOICE_MIN_SPEECH_MS, 350)),
     voiceMaxSpeechMs: Math.max(3000, parseIntSafe(env.VOICE_MAX_SPEECH_MS, 20000)),
     voiceMinRms: Math.max(0, parseIntSafe(env.VOICE_MIN_RMS, 80)),
+    voicePttTimeoutMs: Math.max(5000, parseIntSafe(env.VOICE_PTT_TIMEOUT_MS, 15000)),
+    voiceDebugDrops: parseBool(env.VOICE_DEBUG_DROPS, false),
     ttsEnabled: parseBool(env.TTS_ENABLED, true),
     ttsModel: String(env.TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
     ttsVoice: String(env.TTS_VOICE || 'Kore').trim(),

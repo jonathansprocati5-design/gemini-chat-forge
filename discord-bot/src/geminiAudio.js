@@ -1,10 +1,24 @@
 import { ensureWavBuffer } from './audio.js';
 
-const FALLBACK_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const FALLBACK_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 
 /**
- * Minimal Gemini REST client dedicated to audio transcription (STT)
- * and speech synthesis (TTS) with live voice, tone/style control, and automatic fallback.
+ * Resolves the fastest valid Gemini thinkingLevel for the given STT model.
+ * Uses MINIMAL on flash-lite / 3.6-flash / 3-flash and LOW on 3.8-flash / Gemini 4.
+ */
+export function resolveSttThinkingLevel(modelName) {
+  const m = String(modelName || '').trim().toLowerCase();
+  if (!m.startsWith('gemini-3') && !m.startsWith('gemini-4')) {
+    return null;
+  }
+  const supportsMinimal =
+    m.includes('flash-lite') || m.startsWith('gemini-3.6-flash') || m.startsWith('gemini-3-flash');
+  return supportsMinimal ? 'MINIMAL' : 'LOW';
+}
+
+/**
+ * Minimal Gemini REST client dedicated to fast audio transcription (STT)
+ * and speech synthesis (TTS) with live voice, tone/style control, and sticky automatic fallback.
  */
 export class GeminiAudioClient {
   constructor({ apiKey, apiBaseUrl, sttModel, ttsModel, ttsVoice, ttsStyle = '' }) {
@@ -12,6 +26,7 @@ export class GeminiAudioClient {
     this.apiBaseUrl = String(apiBaseUrl || 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
     this.sttModel = sttModel || 'gemini-3.5-flash-lite';
     this.ttsModel = ttsModel || 'gemini-3.8-flash-lite-tts';
+    this.activeTtsModel = this.ttsModel;
     this.ttsVoice = ttsVoice || 'Kore';
     this.ttsStyle = String(ttsStyle || '').trim();
   }
@@ -28,20 +43,36 @@ export class GeminiAudioClient {
 
   getVoiceSettings() {
     return {
-      ttsModel: this.ttsModel,
+      ttsModel: this.activeTtsModel,
+      configuredTtsModel: this.ttsModel,
       ttsVoice: this.ttsVoice,
       ttsStyle: this.ttsStyle,
     };
   }
 
   /**
-   * Transcribes a 16kHz mono WAV clip into text using Gemini Flash-Lite.
+   * Transcribes a 16kHz mono WAV clip into text using Gemini Flash-Lite with fast thinking.
    *
    * @param {Buffer} wavBuffer
+   * @param {{ wakeWordHint?: string[] }} [options]
    * @returns {Promise<string>}
    */
-  async transcribeAudio(wavBuffer) {
+  async transcribeAudio(wavBuffer, options = {}) {
     const endpoint = `${this.apiBaseUrl}/models/${encodeURIComponent(this.sttModel)}:generateContent`;
+    const hints = Array.isArray(options.wakeWordHint)
+      ? options.wakeWordHint.map((w) => String(w || '').trim()).filter(Boolean).slice(0, 8)
+      : [];
+    const hintLine =
+      hints.length > 0 ? ` Nomes/chamadas comuns na call: ${hints.join(', ')}.` : '';
+
+    const generationConfig = {
+      maxOutputTokens: 160,
+    };
+    const thinkingLevel = resolveSttThinkingLevel(this.sttModel);
+    if (thinkingLevel) {
+      generationConfig.thinkingConfig = { thinkingLevel };
+    }
+
     const payload = {
       contents: [
         {
@@ -50,8 +81,9 @@ export class GeminiAudioClient {
             {
               text:
                 'Transcreva fielmente em portugues (ou no idioma falado) apenas o que o jogador disse neste audio. ' +
-                'Nao explique nem responda a pergunta, apenas transcreva. ' +
-                'Se houver apenas ruido, respiracao, teclado ou silencio, responda exatamente: VAZIO',
+                'Nao explique nem responda a pergunta, apenas transcreva.' +
+                hintLine +
+                ' Se houver apenas ruido, respiracao, teclado ou silencio, responda exatamente: VAZIO',
             },
             {
               inlineData: {
@@ -62,9 +94,7 @@ export class GeminiAudioClient {
           ],
         },
       ],
-      generationConfig: {
-        maxOutputTokens: 200,
-      },
+      generationConfig,
     };
 
     const res = await fetch(endpoint, {
@@ -89,7 +119,7 @@ export class GeminiAudioClient {
       .join(' ')
       .trim();
 
-    if (!text || /^vazio\.?$/i.test(text)) {
+    if (!text || /^v\s*a\s*z\s*i\s*o\.?$/i.test(text)) {
       return '';
     }
     return text;
@@ -98,7 +128,7 @@ export class GeminiAudioClient {
   /**
    * Synthesizes spoken audio (WAV buffer) from text using Gemini TTS.
    * Uses structured {@code part.speechMetadata.style} on Gemini 3.8+ TTS models,
-   * and automatically falls back to {@code gemini-2.5-flash-preview-tts} if the
+   * and automatically falls back (sticky) to {@code gemini-2.5-flash-preview-tts} if the
    * configured 3.8 TTS model is unavailable or quota-limited on the API key's tier.
    *
    * @param {string} text
@@ -119,20 +149,23 @@ export class GeminiAudioClient {
 
     const voiceName = overrides.voice ? String(overrides.voice).trim() : this.ttsVoice;
     const style = overrides.style !== undefined ? String(overrides.style || '').trim() : this.ttsStyle;
+    const primaryModel = this.activeTtsModel;
 
     try {
-      return await this._callTtsModel(this.ttsModel, cleanText, voiceName, style);
+      return await this._callTtsModel(primaryModel, cleanText, voiceName, style);
     } catch (err) {
       const shouldFallback =
-        this.ttsModel !== FALLBACK_TTS_MODEL &&
+        primaryModel !== FALLBACK_TTS_MODEL &&
         /HTTP (?:400|403|404|429)/.test(err.message);
       if (!shouldFallback) {
         throw err;
       }
       console.warn(
-        `[Gemini TTS] Modelo '${this.ttsModel}' falhou (${err.message}). Tentando fallback automatico com '${FALLBACK_TTS_MODEL}'...`
+        `[Gemini TTS] Modelo '${primaryModel}' falhou (${err.message}). Trocando automaticamente para '${FALLBACK_TTS_MODEL}' para evitar atrasos...`
       );
-      return await this._callTtsModel(FALLBACK_TTS_MODEL, cleanText, voiceName, style);
+      const wav = await this._callTtsModel(FALLBACK_TTS_MODEL, cleanText, voiceName, style);
+      this.activeTtsModel = FALLBACK_TTS_MODEL;
+      return wav;
     }
   }
 

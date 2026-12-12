@@ -148,7 +148,109 @@ test('GeminiAudioClient falls back to gemini-2.5-flash-preview-tts when 3.8 TTS 
     assert.equal(hitModels.length, 2);
     assert.ok(hitModels[0].includes('gemini-3.8-flash-lite-tts'));
     assert.ok(hitModels[1].includes('gemini-2.5-flash-preview-tts'));
+    assert.equal(client.getVoiceSettings().ttsModel, 'gemini-2.5-flash-preview-tts');
+
+    // Second call must go straight to sticky fallback without retrying the failed 3.8 model
+    const wav2 = await client.synthesizeSpeech('Segunda chamada rapida');
+    assert.ok(wav2.length > 44);
+    assert.equal(hitModels.length, 3);
+    assert.ok(hitModels[2].includes('gemini-2.5-flash-preview-tts'));
   } finally {
     await new Promise((r) => server.close(r));
   }
 });
+
+test('GeminiAudioClient sends MINIMAL thinkingConfig on STT, handles spaced VAZIO, and builds PTT commands/panel', async () => {
+  const capturedBodies = [];
+  let responseText = 'VAZ IO';
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      capturedBodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: responseText }] } }],
+        })
+      );
+    });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const client = new GeminiAudioClient({
+      apiKey: 'fake',
+      apiBaseUrl: baseUrl,
+      sttModel: 'gemini-3.5-flash-lite',
+    });
+
+    const empty = await client.transcribeAudio(Buffer.from('RIFFfake'), { wakeWordHint: ['gemini', 'gemino'] });
+    assert.equal(empty, '');
+    assert.deepEqual(capturedBodies[0].generationConfig.thinkingConfig, { thinkingLevel: 'MINIMAL' });
+    assert.ok(capturedBodies[0].contents[0].parts[0].text.includes('gemini, gemino'));
+
+    responseText = 'Como esta o TPS?';
+    const text = await client.transcribeAudio(Buffer.from('RIFFfake'));
+    assert.equal(text, 'Como esta o TPS?');
+
+    const cmds = buildSlashCommands();
+    const names = cmds.map((c) => c.name);
+    assert.ok(names.includes('falar'));
+    const voiceModeCmd = cmds.find((c) => c.name === 'voice-mode').toJSON();
+    const choiceValues = voiceModeCmd.options[0].choices.map((ch) => ch.value);
+    assert.deepEqual(choiceValues, ['ptt', 'wakeword', 'always']);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('loadConfig defaults to ptt mode with faster silence cutoff and VoiceManager ignores unarmed speakers', async () => {
+  const { loadConfig } = await import('../src/config.js');
+  const { buildVoiceControlPanel, PANEL_BUTTON_IDS } = await import('../src/commands.js');
+  const { VoiceManager } = await import('../src/voiceManager.js');
+
+  const cfg = loadConfig({});
+  assert.equal(cfg.voiceMode, 'ptt');
+  assert.equal(cfg.voiceSilenceMs, 650);
+  assert.equal(cfg.voiceDebugDrops, false);
+
+  const panel = buildVoiceControlPanel().toJSON();
+  assert.equal(panel.components.length, 5);
+  assert.equal(panel.components[0].custom_id, PANEL_BUTTON_IDS.PTT_PUBLIC);
+
+  let subscribeCalled = false;
+  const vm = new VoiceManager({ config: cfg, audioClient: {}, bridgeClient: {} });
+  const fakeSession = {
+    guildId: 'g1',
+    voiceChannel: { guild: { members: { cache: new Map() } } },
+    connection: {
+      receiver: {
+        speaking: { users: new Set() },
+        subscribe: () => {
+          subscribeCalled = true;
+          throw new Error('Should not subscribe for unarmed user in PTT mode');
+        },
+      },
+    },
+    player: { stop: () => {} },
+    activeStreams: new Set(),
+    armedListeners: new Map(),
+    playbackQueue: [],
+    isPlaying: false,
+  };
+  vm.sessions.set('g1', fakeSession);
+
+  // Unarmed user speaking in PTT mode must be completely ignored without subscribing
+  vm._handleUserSpeakingStart(fakeSession, 'user-casual');
+  assert.equal(subscribeCalled, false);
+
+  // Arming user adds them to armedListeners and disarmUser cleans up
+  const armed = vm.armUserForSingleUtterance('g1', 'user-1', { visibility: 'PRIVATE', timeoutMs: 10000 });
+  assert.equal(armed.armed, true);
+  assert.equal(fakeSession.armedListeners.get('user-1').visibility, 'PRIVATE');
+  assert.equal(vm.disarmUser('g1', 'user-1'), true);
+  assert.equal(fakeSession.armedListeners.has('user-1'), false);
+});
+

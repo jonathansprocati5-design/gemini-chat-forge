@@ -311,8 +311,10 @@ public final class GeminiCommands {
         String bridgeState = (bridgeServer != null && bridgeServer.isRunning()) ? "ON" : "OFF";
 
         String statusMsg = String.format(
-                "[Gemini Status] Modelo: %s | API Key: %s | Visao 3D: %s | Tela: %s | Bridge: %s | Memoria: pub=%d, priv=%d%s",
+                "[Gemini Status] Modelo: %s (thinking=%s) | Consultas sob demanda: %s | API Key: %s | Visao 3D: %s | Tela: %s | Bridge: %s | Memoria: pub=%d, priv=%d%s",
                 GeminiConfig.MODEL.get(),
+                GeminiConfig.THINKING_LEVEL.get(),
+                GeminiConfig.ON_DEMAND_TOOLS_ONLY.get() ? "ON" : "OFF",
                 GeminiConfig.isApiKeyConfigured() ? "OK" : "NAO CONFIGURADA",
                 GeminiConfig.ENABLE_RAYCAST_VISION.get() ? "ON" : "OFF",
                 GeminiConfig.ENABLE_SCREEN_CAPTURE.get() ? "ON" : "OFF",

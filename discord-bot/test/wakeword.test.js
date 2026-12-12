@@ -23,6 +23,17 @@ test('parseVoiceTranscript detects spoken private mode and always mode', () => {
   const always = parseVoiceTranscript('Quantos jogadores estao online?', ['gemini'], 'always');
   assert.equal(always.triggered, true);
   assert.equal(always.prompt, 'Quantos jogadores estao online?');
+
+  const pttDirect = parseVoiceTranscript('Me conta uma piada curta', ['gemini'], 'ptt');
+  assert.equal(pttDirect.triggered, true);
+  assert.equal(pttDirect.prompt, 'Me conta uma piada curta');
+
+  const pttWithWake = parseVoiceTranscript('Gemini, toca Linkin Park', ['gemini'], 'ptt');
+  assert.equal(pttWithWake.triggered, true);
+  assert.equal(pttWithWake.prompt, 'toca Linkin Park');
+
+  const spacedEmpty = parseVoiceTranscript('VAZ IO', ['gemini'], 'ptt');
+  assert.equal(spacedEmpty.triggered, false);
 });
 
 test('parseDiscordTextTrigger handles @gemini-public, @gemini-private, mentions, and auto-channel', () => {

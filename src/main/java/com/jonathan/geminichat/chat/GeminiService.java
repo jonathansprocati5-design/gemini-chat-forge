@@ -6,6 +6,7 @@ import com.jonathan.geminichat.config.GeminiConfig;
 import com.jonathan.geminichat.context.GameContextCollector;
 import com.jonathan.geminichat.gemini.GeminiClient;
 import com.jonathan.geminichat.memory.ConversationMemory;
+import com.jonathan.geminichat.tools.GameQueryDetector;
 import com.jonathan.geminichat.tools.ServerToolExecutor;
 import com.jonathan.geminichat.vision.ScreenCaptureManager;
 import net.minecraft.ChatFormatting;
@@ -28,8 +29,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Central coordinator shared by Minecraft in-game chat and the local Discord HTTP bridge.
- * Handles cooldowns, live game context snapshots, shared persistent conversation memory,
- * multimodal attachments, vision tools, and async Gemini API calls.
+ * Avoids heavy server-thread game queries on casual chat by running game context & tools
+ * strictly on demand when {@code onDemandToolsOnly = true}.
  */
 public final class GeminiService {
     private static final Logger LOGGER = LoggerFactory.getLogger(GeminiService.class);
@@ -142,7 +143,13 @@ public final class GeminiService {
                     .withStyle(ChatFormatting.DARK_GRAY, ChatFormatting.ITALIC));
         }
 
-        String contextSnapshot = GeminiConfig.INCLUDE_PLAYER_CONTEXT.get()
+        boolean onDemandOnly = GeminiConfig.ON_DEMAND_TOOLS_ONLY.get();
+        GameQueryDetector.Detection detection = onDemandOnly
+                ? GameQueryDetector.analyze(prompt, false)
+                : null;
+
+        // Only collect heavy world/biome/inventory snapshot when explicitly enabled AND (not on-demand or game info asked)
+        String contextSnapshot = (GeminiConfig.INCLUDE_PLAYER_CONTEXT.get() && (!onDemandOnly || detection.needsGameInfo()))
                 ? GameContextCollector.collectPlayerContextSummary(player, opLevel)
                 : "";
 
@@ -174,8 +181,9 @@ public final class GeminiService {
                 ? new ServerToolExecutor(server, playerUuid, playerName, isOp, enableOpTools, opLevel,
                         enableRaycast, enableScreenCap, screenCaptureManager)
                 : null;
-        JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema() : null;
+        JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema(detection) : null;
 
+        long startMs = System.currentTimeMillis();
         executor.submit(() -> {
             GeminiClient.Response response = geminiClient.generateReplyMultimodal(
                     requestConfig,
@@ -183,7 +191,7 @@ public final class GeminiService {
                     promptWithContext,
                     List.of(),
                     toolsSchema,
-                    toolExecutor != null ? toolExecutor::execute : null
+                    toolsSchema != null ? toolExecutor::execute : null
             );
 
             server.execute(() -> {
@@ -212,15 +220,16 @@ public final class GeminiService {
                     sendPrivateReply(server, playerUuid, privatePrefix, lines);
                 }
 
-                LOGGER.info("[Gemini {}] {} -> {} caracteres ({} tool calls)",
-                        visibility, playerName, sanitized.length(), response.toolCallsExecuted());
+                LOGGER.info("[Gemini {}] {} -> {} chars ({} tool calls, {}ms)",
+                        visibility, playerName, sanitized.length(), response.toolCallsExecuted(),
+                        System.currentTimeMillis() - startMs);
             });
         });
     }
 
     /**
      * Handles an external prompt coming from the Discord voice/image bot bridge.
-     * Shares the exact same conversation memory, player context, vision tools, and OP controls.
+     * In on-demand mode, ordinary conversation skips the Minecraft server main thread completely!
      */
     public CompletableFuture<ExternalPromptResult> handleExternalPrompt(MinecraftServer server, ExternalPromptRequest req) {
         CompletableFuture<ExternalPromptResult> resultFuture = new CompletableFuture<>();
@@ -263,7 +272,35 @@ public final class GeminiService {
         String linkedMcName = linkedOpt.map(AccountLinkStore.LinkedAccount::minecraftName).orElse(null);
         String displaySpeaker = linkedMcName != null ? linkedMcName : discordName;
 
-        // Snapshot player state and permissions on the server main thread
+        boolean onDemandOnly = GeminiConfig.ON_DEMAND_TOOLS_ONLY.get();
+        GameQueryDetector.Detection detection = onDemandOnly
+                ? GameQueryDetector.analyze(finalPromptText, !attachments.isEmpty())
+                : null;
+        boolean needsServerState = !onDemandOnly || detection.needsAnyTool();
+
+        // Fast path: ordinary chat without any game/vision/OP request does NOT touch the Minecraft main thread!
+        if (!needsServerState) {
+            executor.submit(() -> runExternalGeminiCall(
+                    server,
+                    resultFuture,
+                    apiKey,
+                    finalPromptText,
+                    attachments,
+                    visibility,
+                    discordId,
+                    linkedUuid,
+                    linkedMcName,
+                    displaySpeaker,
+                    sourceTag,
+                    false,
+                    false,
+                    "",
+                    detection
+            ));
+            return resultFuture;
+        }
+
+        // Game/vision/OP path: check online player & OP status safely on the server main thread
         server.execute(() -> {
             int opLevel = GeminiConfig.OP_PERMISSION_LEVEL.get();
             ServerPlayer onlinePlayer = linkedUuid != null ? server.getPlayerList().getPlayer(linkedUuid) : null;
@@ -272,124 +309,149 @@ public final class GeminiService {
                     ? onlinePlayer.hasPermissions(opLevel)
                     : ServerToolExecutor.isOfflineOp(server, linkedUuid, linkedMcName, opLevel);
 
-            String cooldownKey = linkedUuid != null ? "mc:" + linkedUuid : "discord:" + discordId;
-            long remainingCooldown = checkAndRecordCooldown(cooldownKey, isOp);
-            if (remainingCooldown > 0) {
-                resultFuture.complete(ExternalPromptResult.fail(
-                        "Aguarde " + remainingCooldown + "s antes de perguntar novamente.",
-                        visibility
-                ));
-                return;
-            }
-
             String contextSnapshot = "";
-            if (GeminiConfig.INCLUDE_PLAYER_CONTEXT.get()) {
+            if (GeminiConfig.INCLUDE_PLAYER_CONTEXT.get() && (!onDemandOnly || detection.needsGameInfo())) {
                 if (onlinePlayer != null) {
                     contextSnapshot = GameContextCollector.collectPlayerContextSummary(onlinePlayer, opLevel);
-                } else {
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("[Contexto externo via ").append(sourceTag).append("]\n");
-                    sb.append("- Usuario Discord: ").append(discordName);
-                    if (linkedMcName != null) {
-                        sb.append(" (vinculado ao jogador Minecraft '").append(linkedMcName)
-                                .append("', atualmente offline, OP: ").append(isOp ? "sim" : "nao").append(")\n");
-                    } else {
-                        sb.append(" (conta ainda nao vinculada ao Minecraft)\n");
-                    }
-                    sb.append("- Jogadores online no Minecraft agora: ")
-                            .append(server.getPlayerCount()).append("/").append(server.getMaxPlayers()).append("\n");
-                    contextSnapshot = sb.toString();
                 }
             }
 
-            // Share the exact same conversation memory key with Minecraft!
-            String conversationKey;
-            if (visibility == TriggerParser.Visibility.PUBLIC) {
-                conversationKey = ConversationMemory.PUBLIC_KEY;
-            } else if (linkedUuid != null) {
-                conversationKey = ConversationMemory.privateKey(linkedUuid);
-            } else {
-                conversationKey = ConversationMemory.privateDiscordKey(discordId);
-            }
-
-            int maxMemory = GeminiConfig.MEMORY_MAX_MESSAGES.get();
-            List<ConversationMemory.ChatMessage> history = maxMemory > 0
-                    ? memory.getHistory(conversationKey)
-                    : List.of();
-
-            GeminiClient.RequestConfig requestConfig = snapshotRequestConfig(apiKey);
-            boolean enableTools = GeminiConfig.ENABLE_TOOLS.get();
-            boolean enableOpTools = GeminiConfig.ENABLE_OP_TOOLS.get();
-            boolean enableRaycast = GeminiConfig.ENABLE_RAYCAST_VISION.get();
-            boolean enableScreenCap = GeminiConfig.ENABLE_SCREEN_CAPTURE.get();
-            boolean mirrorPublic = GeminiConfig.MIRROR_DISCORD_PUBLIC_TO_MINECRAFT.get();
-            String mirrorPrefix = GeminiConfig.DISCORD_MIRROR_PREFIX.get();
-            String publicPrefix = GeminiConfig.CHAT_PREFIX.get();
-            int maxResponseLength = GeminiConfig.MAX_RESPONSE_LENGTH.get();
-            int chunkSize = GeminiConfig.CHAT_CHUNK_SIZE.get();
-
-            String attachmentNote = attachments.isEmpty() ? "" : " [+" + attachments.size() + " imagem(ns) do Discord]";
-            String storedUserTurn = displaySpeaker + " (Discord): " + finalPromptText + attachmentNote;
-            String promptWithContext = contextSnapshot + "\nMensagem de " + displaySpeaker + " via " + sourceTag + ":\n" + finalPromptText;
-
-            ServerToolExecutor toolExecutor = enableTools
-                    ? new ServerToolExecutor(server, linkedUuid, displaySpeaker, isOp, enableOpTools, opLevel,
-                            enableRaycast, enableScreenCap, screenCaptureManager)
-                    : null;
-            JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema() : null;
-
-            executor.submit(() -> {
-                GeminiClient.Response response = geminiClient.generateReplyMultimodal(
-                        requestConfig,
-                        history,
-                        promptWithContext,
-                        attachments,
-                        toolsSchema,
-                        toolExecutor != null ? toolExecutor::execute : null
-                );
-
-                if (!response.success()) {
-                    resultFuture.complete(ExternalPromptResult.fail(response.errorMessage(), visibility));
-                    return;
-                }
-
-                // Allow slightly fuller replies for Discord while sanitizing cleanly for Minecraft mirror
-                String discordReply = response.text().trim();
-                String mcSanitized = ChatFormatter.sanitizeForMinecraft(discordReply, maxResponseLength);
-                if (maxMemory > 0 && !mcSanitized.isEmpty()) {
-                    memory.appendTurn(conversationKey, storedUserTurn, mcSanitized, maxMemory);
-                }
-
-                if (visibility == TriggerParser.Visibility.PUBLIC && mirrorPublic && !mcSanitized.isEmpty()) {
-                    server.execute(() -> {
-                        server.getPlayerList().broadcastSystemMessage(
-                                Component.literal(mirrorPrefix + " ")
-                                        .withStyle(ChatFormatting.BLUE, ChatFormatting.BOLD)
-                                        .append(Component.literal(displaySpeaker + ": ").withStyle(ChatFormatting.GOLD))
-                                        .append(Component.literal(finalPromptText + attachmentNote).withStyle(ChatFormatting.GRAY)),
-                                false
-                        );
-                        List<String> lines = ChatFormatter.splitIntoChunks(mcSanitized, chunkSize);
-                        broadcastPublicReply(server, publicPrefix, displaySpeaker, lines);
-                    });
-                }
-
-                LOGGER.info("[Gemini {} via {}] {} -> {} caracteres ({} tool calls)",
-                        visibility, sourceTag, displaySpeaker, discordReply.length(), response.toolCallsExecuted());
-
-                resultFuture.complete(new ExternalPromptResult(
-                        true,
-                        discordReply,
-                        null,
-                        visibility,
-                        response.toolCallsExecuted(),
-                        linkedMcName,
-                        playerOnline
-                ));
-            });
+            final String finalContextSnapshot = contextSnapshot;
+            executor.submit(() -> runExternalGeminiCall(
+                    server,
+                    resultFuture,
+                    apiKey,
+                    finalPromptText,
+                    attachments,
+                    visibility,
+                    discordId,
+                    linkedUuid,
+                    linkedMcName,
+                    displaySpeaker,
+                    sourceTag,
+                    playerOnline,
+                    isOp,
+                    finalContextSnapshot,
+                    detection
+            ));
         });
 
         return resultFuture;
+    }
+
+    private void runExternalGeminiCall(
+            MinecraftServer server,
+            CompletableFuture<ExternalPromptResult> resultFuture,
+            String apiKey,
+            String finalPromptText,
+            List<GeminiClient.MediaAttachment> attachments,
+            TriggerParser.Visibility visibility,
+            String discordId,
+            UUID linkedUuid,
+            String linkedMcName,
+            String displaySpeaker,
+            String sourceTag,
+            boolean playerOnline,
+            boolean isOp,
+            String contextSnapshot,
+            GameQueryDetector.Detection detection
+    ) {
+        long startMs = System.currentTimeMillis();
+        String cooldownKey = linkedUuid != null ? "mc:" + linkedUuid : "discord:" + discordId;
+        long remainingCooldown = checkAndRecordCooldown(cooldownKey, isOp);
+        if (remainingCooldown > 0) {
+            resultFuture.complete(ExternalPromptResult.fail(
+                    "Aguarde " + remainingCooldown + "s antes de perguntar novamente.",
+                    visibility
+            ));
+            return;
+        }
+
+        String conversationKey;
+        if (visibility == TriggerParser.Visibility.PUBLIC) {
+            conversationKey = ConversationMemory.PUBLIC_KEY;
+        } else if (linkedUuid != null) {
+            conversationKey = ConversationMemory.privateKey(linkedUuid);
+        } else {
+            conversationKey = ConversationMemory.privateDiscordKey(discordId);
+        }
+
+        int maxMemory = GeminiConfig.MEMORY_MAX_MESSAGES.get();
+        List<ConversationMemory.ChatMessage> history = maxMemory > 0
+                ? memory.getHistory(conversationKey)
+                : List.of();
+
+        GeminiClient.RequestConfig requestConfig = snapshotRequestConfig(apiKey);
+        int opLevel = GeminiConfig.OP_PERMISSION_LEVEL.get();
+        boolean enableTools = GeminiConfig.ENABLE_TOOLS.get();
+        boolean enableOpTools = GeminiConfig.ENABLE_OP_TOOLS.get();
+        boolean enableRaycast = GeminiConfig.ENABLE_RAYCAST_VISION.get();
+        boolean enableScreenCap = GeminiConfig.ENABLE_SCREEN_CAPTURE.get();
+        boolean mirrorPublic = GeminiConfig.MIRROR_DISCORD_PUBLIC_TO_MINECRAFT.get();
+        String mirrorPrefix = GeminiConfig.DISCORD_MIRROR_PREFIX.get();
+        String publicPrefix = GeminiConfig.CHAT_PREFIX.get();
+        int maxResponseLength = GeminiConfig.MAX_RESPONSE_LENGTH.get();
+        int chunkSize = GeminiConfig.CHAT_CHUNK_SIZE.get();
+
+        String attachmentNote = attachments.isEmpty() ? "" : " [+" + attachments.size() + " imagem(ns) do Discord]";
+        String storedUserTurn = displaySpeaker + " (Discord): " + finalPromptText + attachmentNote;
+        String promptWithContext = contextSnapshot.isEmpty()
+                ? displaySpeaker + " (" + sourceTag + "): " + finalPromptText
+                : contextSnapshot + "\nMensagem de " + displaySpeaker + " via " + sourceTag + ":\n" + finalPromptText;
+
+        ServerToolExecutor toolExecutor = enableTools
+                ? new ServerToolExecutor(server, linkedUuid, displaySpeaker, isOp, enableOpTools, opLevel,
+                        enableRaycast, enableScreenCap, screenCaptureManager)
+                : null;
+        JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema(detection) : null;
+
+        GeminiClient.Response response = geminiClient.generateReplyMultimodal(
+                requestConfig,
+                history,
+                promptWithContext,
+                attachments,
+                toolsSchema,
+                toolsSchema != null ? toolExecutor::execute : null
+        );
+
+        if (!response.success()) {
+            resultFuture.complete(ExternalPromptResult.fail(response.errorMessage(), visibility));
+            return;
+        }
+
+        String discordReply = response.text().trim();
+        String mcSanitized = ChatFormatter.sanitizeForMinecraft(discordReply, maxResponseLength);
+        if (maxMemory > 0 && !mcSanitized.isEmpty()) {
+            memory.appendTurn(conversationKey, storedUserTurn, mcSanitized, maxMemory);
+        }
+
+        if (visibility == TriggerParser.Visibility.PUBLIC && mirrorPublic && !mcSanitized.isEmpty()) {
+            server.execute(() -> {
+                server.getPlayerList().broadcastSystemMessage(
+                        Component.literal(mirrorPrefix + " ")
+                                .withStyle(ChatFormatting.BLUE, ChatFormatting.BOLD)
+                                .append(Component.literal(displaySpeaker + ": ").withStyle(ChatFormatting.GOLD))
+                                .append(Component.literal(finalPromptText + attachmentNote).withStyle(ChatFormatting.GRAY)),
+                        false
+                );
+                List<String> lines = ChatFormatter.splitIntoChunks(mcSanitized, chunkSize);
+                broadcastPublicReply(server, publicPrefix, displaySpeaker, lines);
+            });
+        }
+
+        LOGGER.info("[Gemini {} via {}] {} -> {} chars ({} tool calls, {}ms)",
+                visibility, sourceTag, displaySpeaker, discordReply.length(),
+                response.toolCallsExecuted(), System.currentTimeMillis() - startMs);
+
+        resultFuture.complete(new ExternalPromptResult(
+                true,
+                discordReply,
+                null,
+                visibility,
+                response.toolCallsExecuted(),
+                linkedMcName,
+                playerOnline
+        ));
     }
 
     private long checkAndRecordCooldown(String key, boolean isOp) {
@@ -418,7 +480,8 @@ public final class GeminiService {
                 GeminiConfig.SYSTEM_PROMPT.get(),
                 GeminiConfig.REQUEST_TIMEOUT_SECONDS.get(),
                 GeminiConfig.MAX_OUTPUT_TOKENS.get(),
-                GeminiConfig.MAX_TOOL_ROUNDS.get()
+                GeminiConfig.MAX_TOOL_ROUNDS.get(),
+                GeminiConfig.THINKING_LEVEL.get()
         );
     }
 
