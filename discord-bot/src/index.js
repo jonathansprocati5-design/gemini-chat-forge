@@ -124,6 +124,7 @@ async function main() {
 
   client.once(Events.ClientReady, async (readyClient) => {
     console.log(`[Discord] Bot logado como ${readyClient.user.tag}`);
+    voiceManager.addWakeWord(readyClient.user.username);
     try {
       await registerSlashCommands({
         token: config.discordToken,
@@ -190,7 +191,7 @@ async function main() {
         await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
         const modeDesc =
           voiceManager.voiceMode === 'wakeword'
-            ? `palavra-chave (${config.wakeWords.join(', ')})`
+            ? `palavra-chave (${voiceManager.wakeWords.join(', ')})`
             : 'sempre ouvindo';
         await interaction.editReply(
           `🎙️ Conectado em **${voiceChannel.name}**! Modo: **${modeDesc}** | Voz (TTS): **${voiceManager.ttsEnabled ? 'ON' : 'OFF'}** | Use \`/play\` ou diga *"Gemini, toca..."* para musica online.`

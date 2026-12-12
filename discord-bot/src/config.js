@@ -11,7 +11,7 @@ function parseIntSafe(value, defaultValue) {
 }
 
 export function loadConfig(env = process.env) {
-  const wakeWords = String(env.WAKE_WORDS || 'gemini,gemine,jemini,geminis')
+  const wakeWords = String(env.WAKE_WORDS || 'gemini,gemino,gemine,jemini,geminis')
     .split(',')
     .map((w) => w.trim().toLowerCase())
     .filter(Boolean);
@@ -31,11 +31,11 @@ export function loadConfig(env = process.env) {
       .replace(/\/+$/, ''),
     bridgeToken: String(env.BRIDGE_TOKEN || '').trim(),
     voiceMode,
-    wakeWords: wakeWords.length > 0 ? wakeWords : ['gemini'],
+    wakeWords: wakeWords.length > 0 ? wakeWords : ['gemini', 'gemino'],
     voiceSilenceMs: Math.max(400, parseIntSafe(env.VOICE_SILENCE_MS, 900)),
-    voiceMinSpeechMs: Math.max(200, parseIntSafe(env.VOICE_MIN_SPEECH_MS, 450)),
+    voiceMinSpeechMs: Math.max(200, parseIntSafe(env.VOICE_MIN_SPEECH_MS, 350)),
     voiceMaxSpeechMs: Math.max(3000, parseIntSafe(env.VOICE_MAX_SPEECH_MS, 20000)),
-    voiceMinRms: Math.max(0, parseIntSafe(env.VOICE_MIN_RMS, 250)),
+    voiceMinRms: Math.max(0, parseIntSafe(env.VOICE_MIN_RMS, 80)),
     ttsEnabled: parseBool(env.TTS_ENABLED, true),
     ttsModel: String(env.TTS_MODEL || 'gemini-3.8-flash-lite-tts').trim(),
     ttsVoice: String(env.TTS_VOICE || 'Kore').trim(),

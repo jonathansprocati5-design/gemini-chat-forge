@@ -105,3 +105,50 @@ test('GeminiAudioClient sends speechMetadata.style on Gemini 3.8 TTS and falls b
     await new Promise((r) => server.close(r));
   }
 });
+
+test('GeminiAudioClient falls back to gemini-2.5-flash-preview-tts when 3.8 TTS returns HTTP 429', async () => {
+  const hitModels = [];
+  const server = http.createServer((req, res) => {
+    hitModels.push(req.url);
+    req.resume();
+    req.on('end', () => {
+      if (req.url.includes('gemini-3.8-flash-lite-tts')) {
+        res.writeHead(429, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Quota exceeded on free tier' } }));
+        return;
+      }
+      const fakePcm = Buffer.alloc(16, 2).toString('base64');
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { mimeType: 'audio/L16;codec=pcm;rate=24000', data: fakePcm } }],
+              },
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const client = new GeminiAudioClient({
+      apiKey: 'fake',
+      apiBaseUrl: baseUrl,
+      ttsModel: 'gemini-3.8-flash-lite-tts',
+      ttsVoice: 'Kore',
+      ttsStyle: 'animado',
+    });
+    const wav = await client.synthesizeSpeech('Testando fallback');
+    assert.ok(wav.length > 44);
+    assert.equal(hitModels.length, 2);
+    assert.ok(hitModels[0].includes('gemini-3.8-flash-lite-tts'));
+    assert.ok(hitModels[1].includes('gemini-2.5-flash-preview-tts'));
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
