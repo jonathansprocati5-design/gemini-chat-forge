@@ -1,9 +1,11 @@
 import path from 'node:path';
 import { Client, Events, GatewayIntentBits, MessageFlags } from 'discord.js';
+import { ActionPoller } from './actionPoller.js';
 import { BridgeClient } from './bridgeClient.js';
 import { PANEL_BUTTON_IDS, buildVoiceControlPanel, registerSlashCommands } from './commands.js';
 import { loadConfig, validateConfig } from './config.js';
 import { GeminiAudioClient } from './geminiAudio.js';
+import { startLocalHotkeyServer } from './hotkeyServer.js';
 import { MusicManager, checkBinaryAvailable, formatDuration } from './musicManager.js';
 import {
   formatVoiceListMessage,
@@ -23,7 +25,7 @@ const MAX_IMAGES_PER_MESSAGE = 4;
 
 function formatVoiceModeLabel(mode, wakeWords) {
   if (mode === 'ptt') {
-    return 'Botao / /falar (nao captura conversa normal)';
+    return 'Botao / F8 / /falar (nao captura conversa normal)';
   }
   if (mode === 'always') {
     return 'Sempre ouvindo na call';
@@ -110,6 +112,7 @@ async function main() {
     ttsModel: config.ttsModel,
     ttsVoice: initialVoice,
     ttsStyle: initialStyle,
+    ttsStreaming: config.ttsStreaming,
   });
 
   const musicManager = new MusicManager({ config });
@@ -131,6 +134,20 @@ async function main() {
       GatewayIntentBits.MessageContent,
       GatewayIntentBits.DirectMessages,
     ],
+  });
+
+  const actionPoller = new ActionPoller({
+    client,
+    bridgeClient,
+    voiceManager,
+    musicManager,
+    config,
+  });
+
+  const hotkeyServer = startLocalHotkeyServer({
+    port: config.hotkeyPort,
+    voiceManager,
+    config,
   });
 
   async function armUserForVoice(interaction, isPrivate) {
@@ -156,7 +173,11 @@ async function main() {
     if (!existing) {
       await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       deferred = true;
-      await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
+      await voiceManager.join({
+        voiceChannel,
+        textChannel: interaction.channel,
+        initiatedByUserId: interaction.user.id,
+      });
     }
 
     const armed = voiceManager.armUserForSingleUtterance(interaction.guildId, interaction.user.id, {
@@ -214,6 +235,9 @@ async function main() {
     } else {
       console.warn(`[Bridge] Aviso: servidor Minecraft ainda nao acessivel em ${config.bridgeUrl} (${health.error})`);
     }
+
+    // Start bidirectional Minecraft <-> Discord action listener (PTT hotkey + music from Minecraft)
+    actionPoller.start();
   });
 
   // Handle Slash Commands, Autocomplete & Interactive Voice Control Panel Buttons
@@ -300,16 +324,20 @@ async function main() {
           return;
         }
         await interaction.deferReply();
-        await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
+        await voiceManager.join({
+          voiceChannel,
+          textChannel: interaction.channel,
+          initiatedByUserId: interaction.user.id,
+        });
         const modeDesc = formatVoiceModeLabel(voiceManager.voiceMode, voiceManager.wakeWords);
         const hint =
           voiceManager.voiceMode === 'ptt'
-            ? 'Clique em **🎙️ Falar com Gemini** abaixo (ou use `/falar`) quando quiser perguntar algo — sua conversa normal na call **não** será capturada!'
+            ? 'Aperte **`F8`** no Minecraft (ou no `atalho-teclado.bat`), clique em **🎙️ Falar com Gemini** abaixo ou use `/falar` — sua conversa normal **não** será capturada!'
             : 'Use os botões abaixo, `/play <musica>` ou chame o Gemini por voz.';
         await interaction.editReply({
           content:
             `🎙️ Conectado em **${voiceChannel.name}**!\n` +
-            `- **Modo:** ${modeDesc} | **Voz (TTS):** ${voiceManager.ttsEnabled ? 'ON' : 'OFF'}\n` +
+            `- **Modo:** ${modeDesc} | **Voz (TTS):** ${voiceManager.ttsEnabled ? 'ON (streaming)' : 'OFF'}\n` +
             `- ${hint}`,
           components: [buildVoiceControlPanel()],
         });
@@ -340,7 +368,11 @@ async function main() {
         const query = interaction.options.getString('busca', true);
         await interaction.deferReply();
 
-        const session = await voiceManager.join({ voiceChannel, textChannel: interaction.channel });
+        const session = await voiceManager.join({
+          voiceChannel,
+          textChannel: interaction.channel,
+          initiatedByUserId: interaction.user.id,
+        });
         const username = interaction.member?.displayName || interaction.user.username;
 
         const res = await musicManager.enqueue({
@@ -737,6 +769,12 @@ async function main() {
 
   const shutdown = () => {
     console.log('[Discord] Encerrando bot...');
+    actionPoller.stop();
+    try {
+      hotkeyServer?.close();
+    } catch {
+      // ignore
+    }
     voiceManager.leaveAll();
     client.destroy();
     process.exit(0);

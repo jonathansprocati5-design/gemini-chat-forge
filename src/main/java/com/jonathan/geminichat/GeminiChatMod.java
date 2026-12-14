@@ -1,6 +1,7 @@
 package com.jonathan.geminichat;
 
 import com.jonathan.geminichat.bridge.AccountLinkStore;
+import com.jonathan.geminichat.bridge.DiscordActionBridge;
 import com.jonathan.geminichat.bridge.GeminiBridgeServer;
 import com.jonathan.geminichat.chat.ChatEventHandler;
 import com.jonathan.geminichat.chat.GeminiService;
@@ -27,9 +28,9 @@ import org.slf4j.LoggerFactory;
 import java.nio.file.Path;
 
 /**
- * Main entry point for Gemini Chat v2.0.0 (Forge 1.20.1).
+ * Main entry point for Gemini Chat v2.4.0 (Forge 1.20.1).
  * Works 100% server-side for all players, with optional client-side installation
- * unlocking live Minecraft window screenshot capture.
+ * unlocking live Minecraft window screenshot capture and in-game Discord PTT keybinds.
  */
 @Mod(GeminiChatMod.MOD_ID)
 public final class GeminiChatMod {
@@ -37,14 +38,16 @@ public final class GeminiChatMod {
     private static final Logger LOGGER = LoggerFactory.getLogger(GeminiChatMod.class);
 
     private static volatile ScreenCaptureManager screenCaptureManagerInstance;
+    private static volatile GeminiService geminiServiceInstance;
 
     private final AccountLinkStore accountLinkStore;
     private final ScreenCaptureManager screenCaptureManager;
+    private final DiscordActionBridge discordActionBridge;
     private final GeminiService geminiService;
     private final GeminiBridgeServer bridgeServer;
 
     public GeminiChatMod() {
-        // Optional on clients: players without this mod join seamlessly; players with it unlock screen capture
+        // Optional on clients: players without this mod join seamlessly; players with it unlock screen capture & PTT hotkey
         ModLoadingContext.get().registerExtensionPoint(
                 IExtensionPoint.DisplayTest.class,
                 () -> new IExtensionPoint.DisplayTest(
@@ -65,10 +68,12 @@ public final class GeminiChatMod {
 
         this.accountLinkStore = new AccountLinkStore();
         this.screenCaptureManager = new ScreenCaptureManager();
+        this.discordActionBridge = new DiscordActionBridge();
         screenCaptureManagerInstance = this.screenCaptureManager;
 
-        this.geminiService = new GeminiService(accountLinkStore, screenCaptureManager);
-        this.bridgeServer = new GeminiBridgeServer(geminiService);
+        this.geminiService = new GeminiService(accountLinkStore, screenCaptureManager, discordActionBridge);
+        geminiServiceInstance = this.geminiService;
+        this.bridgeServer = new GeminiBridgeServer(geminiService, discordActionBridge);
 
         MinecraftForge.EVENT_BUS.register(new ChatEventHandler(geminiService));
         MinecraftForge.EVENT_BUS.register(new GeminiCommands(geminiService, bridgeServer));
@@ -77,12 +82,16 @@ public final class GeminiChatMod {
         // Strictly isolated client-only init (never loaded on dedicated servers)
         DistExecutor.unsafeRunWhenOn(Dist.CLIENT, () -> ClientBootstrap::init);
 
-        LOGGER.info("Gemini Chat v2.3.0 carregado. Configure sua API Key em config/{}",
+        LOGGER.info("Gemini Chat v2.4.0 carregado. Configure sua API Key em config/{}",
                 GeminiConfig.CONFIG_FILE_NAME);
     }
 
     public static ScreenCaptureManager getScreenCaptureManager() {
         return screenCaptureManagerInstance;
+    }
+
+    public static GeminiService getGeminiService() {
+        return geminiServiceInstance;
     }
 
     @SubscribeEvent
@@ -107,6 +116,7 @@ public final class GeminiChatMod {
     @SubscribeEvent
     public void onServerStopping(ServerStoppingEvent event) {
         LOGGER.info("Encerrando Gemini Chat (bridge, workers, capturas e memoria)...");
+        discordActionBridge.shutdown();
         bridgeServer.stop();
         screenCaptureManager.shutdown();
         geminiService.shutdown();

@@ -1,4 +1,4 @@
-import { Readable } from 'node:stream';
+import { PassThrough, Readable } from 'node:stream';
 import {
   AudioPlayerStatus,
   EndBehaviorType,
@@ -10,7 +10,13 @@ import {
   joinVoiceChannel,
 } from '@discordjs/voice';
 import OpusScript from 'opusscript';
-import { computeRms16, downsample48kStereoTo16kMono, pcmToWav, wavToPcm48kStereo } from './audio.js';
+import {
+  StreamingPcmUpsampler,
+  computeRms16,
+  downsample48kStereoTo16kMono,
+  pcmToWav,
+  wavToPcm48kStereo,
+} from './audio.js';
 import { parseMusicVoiceCommand } from './musicIntent.js';
 import { formatDuration } from './musicManager.js';
 import { parseVoiceTranscript } from './wakeword.js';
@@ -18,13 +24,17 @@ import { parseVoiceTranscript } from './wakeword.js';
 // 200ms of 48kHz 16-bit stereo silence used to prime Discord's UDP receive pipeline on join
 const PRIMING_SILENCE_PCM = Buffer.alloc(48000 * 2 * 2 * 0.2);
 
+// ~120ms pre-buffer of 48kHz stereo 16-bit PCM before starting Discord playback (smooth, stutter-free streaming)
+const STREAM_PREBUFFER_BYTES = 48000 * 4 * 0.12;
+
 /**
  * Manages Discord voice channel sessions:
  * - Default mode is Push-to-Talk ("ptt"): ignores all casual conversation (0% CPU/STT) until
- *   a user clicks the Discord "Falar com Gemini" button or runs /falar.
- * - Also supports "wakeword" and "always" modes with fast thinkingConfig STT and clean logs.
+ *   a user triggers it via the Discord panel, /falar, Minecraft keybind (F8), or Windows global hotkey.
+ * - Uses real-time SSE streaming TTS (starts speaking as soon as the first ~120ms of audio arrives)
+ *   and sends Discord chat + starts TTS in parallel to minimize latency.
  * - Handles voice music commands, forwards prompts to the Minecraft Forge bridge,
- *   and plays back Gemini TTS while cleanly pausing/resuming music.
+ *   and cleanly pauses/resumes music during Gemini speech.
  */
 export class VoiceManager {
   constructor({ config, audioClient, bridgeClient, musicManager = null }) {
@@ -33,6 +43,8 @@ export class VoiceManager {
     this.bridgeClient = bridgeClient;
     this.musicManager = musicManager;
     this.sessions = new Map(); // guildId -> session
+    this.lastActiveGuildId = null;
+    this.lastPttUserByGuild = new Map(); // guildId -> userId
     this.voiceMode = ['ptt', 'wakeword', 'always'].includes(config.voiceMode) ? config.voiceMode : 'ptt';
     this.ttsEnabled = config.ttsEnabled;
     this.wakeWords = [...(config.wakeWords || ['gemini', 'gemino'])];
@@ -57,6 +69,36 @@ export class VoiceManager {
     return this.sessions.get(guildId) || null;
   }
 
+  getAnyActiveSession() {
+    if (this.lastActiveGuildId && this.sessions.has(this.lastActiveGuildId)) {
+      return this.sessions.get(this.lastActiveGuildId);
+    }
+    const first = this.sessions.values().next();
+    return first.done ? null : first.value;
+  }
+
+  /**
+   * Resolves the best target Discord user ID for local Windows hotkey requests
+   * when HOTKEY_DISCORD_USER_ID is not explicitly set in .env.
+   */
+  resolveDefaultHotkeyUser(session) {
+    if (!session) return null;
+    const configured = String(this.config.hotkeyDiscordUserId || '').trim();
+    if (configured) return configured;
+
+    const lastUser = this.lastPttUserByGuild.get(session.guildId);
+    if (lastUser) return lastUser;
+
+    const members = session.voiceChannel?.members;
+    if (members && typeof members.values === 'function') {
+      const humans = [...members.values()].filter((m) => !m.user?.bot);
+      if (humans.length === 1) {
+        return humans[0].id;
+      }
+    }
+    return null;
+  }
+
   isTtsActive(guildId) {
     const session = this.sessions.get(guildId);
     return Boolean(session && (session.isPlaying || session.playbackQueue.length > 0));
@@ -77,6 +119,8 @@ export class VoiceManager {
     }
 
     this.disarmUser(guildId, userId);
+    this.lastActiveGuildId = guildId;
+    this.lastPttUserByGuild.set(guildId, userId);
 
     const safeTimeout = Math.max(5000, Number(timeoutMs) || 15000);
     const timer = setTimeout(() => {
@@ -122,13 +166,36 @@ export class VoiceManager {
   }
 
   /**
-   * Immediately stops current Gemini TTS speech, clears queued TTS clips, and resumes music if paused.
+   * Immediately stops current Gemini TTS speech (including aborting active SSE HTTP streams),
+   * clears queued TTS clips, and resumes music if paused.
    */
   stopSpeaking(guildId) {
     const session = this.sessions.get(guildId);
     if (!session) return false;
-    const wasActive = session.isPlaying || session.playbackQueue.length > 0;
-    session.playbackQueue.length = 0;
+    const wasActive = session.isPlaying || session.playbackQueue.length > 0 || Boolean(session.currentTtsAbort);
+
+    if (session.currentTtsAbort) {
+      try {
+        session.currentTtsAbort.abort();
+      } catch {
+        // ignore
+      }
+      session.currentTtsAbort = null;
+    }
+    if (session.currentTtsStream) {
+      try {
+        session.currentTtsStream.destroy();
+      } catch {
+        // ignore
+      }
+      session.currentTtsStream = null;
+    }
+
+    while (session.playbackQueue.length > 0) {
+      const queued = session.playbackQueue.shift();
+      queued?.onStarted?.({ ok: false, aborted: true, firstAudioMs: 0 });
+    }
+
     session.isPlaying = false;
     try {
       session.player.stop(true);
@@ -139,11 +206,13 @@ export class VoiceManager {
     return wasActive;
   }
 
-  async join({ voiceChannel, textChannel }) {
+  async join({ voiceChannel, textChannel, initiatedByUserId = null }) {
     const guildId = voiceChannel.guild.id;
     const existing = this.sessions.get(guildId);
     if (existing && existing.voiceChannel.id === voiceChannel.id) {
       if (textChannel) existing.textChannel = textChannel;
+      if (initiatedByUserId) this.lastPttUserByGuild.set(guildId, initiatedByUserId);
+      this.lastActiveGuildId = guildId;
       return existing;
     }
 
@@ -179,16 +248,20 @@ export class VoiceManager {
       armedListeners: new Map(), // userId -> { visibility, armedAt, expiresAt, timer, onCaptured }
       playbackQueue: [],
       isPlaying: false,
+      currentTtsAbort: null,
+      currentTtsStream: null,
     };
 
     player.on(AudioPlayerStatus.Idle, () => {
       session.isPlaying = false;
+      session.currentTtsStream = null;
       this._drainPlaybackQueue(session);
     });
 
     player.on('error', (err) => {
       console.error('[VoiceManager] Erro no player de voz TTS:', err.message);
       session.isPlaying = false;
+      session.currentTtsStream = null;
       this._drainPlaybackQueue(session);
     });
 
@@ -208,6 +281,10 @@ export class VoiceManager {
     });
 
     this.sessions.set(guildId, session);
+    this.lastActiveGuildId = guildId;
+    if (initiatedByUserId) {
+      this.lastPttUserByGuild.set(guildId, initiatedByUserId);
+    }
 
     // Prime Discord's UDP voice receive stream by playing a tiny 200ms silence frame
     try {
@@ -218,11 +295,11 @@ export class VoiceManager {
       player.play(silenceResource);
       if (this.voiceMode === 'ptt') {
         console.log(
-          `[Voice] Conectado em "${voiceChannel.name}" (modo=ptt [Botao / /falar], TTS=${this.ttsEnabled ? 'ON' : 'OFF'}) — conversa normal NAO sera capturada.`
+          `[Voice] Conectado em "${voiceChannel.name}" (modo=ptt [Botao / F8 / /falar], TTS=${this.ttsEnabled ? 'ON (streaming)' : 'OFF'}) — conversa normal NAO sera capturada.`
         );
       } else {
         console.log(
-          `[Voice] Conectado em "${voiceChannel.name}" (modo=${this.voiceMode}, palavras-chave=[${this.wakeWords.slice(0, 8).join(', ')}], TTS=${this.ttsEnabled ? 'ON' : 'OFF'}).`
+          `[Voice] Conectado em "${voiceChannel.name}" (modo=${this.voiceMode}, palavras-chave=[${this.wakeWords.slice(0, 8).join(', ')}], TTS=${this.ttsEnabled ? 'ON (streaming)' : 'OFF'}).`
         );
       }
     } catch (err) {
@@ -237,15 +314,14 @@ export class VoiceManager {
     const session = this.sessions.get(guildId);
     this.musicManager?.cleanupGuild(guildId);
     if (!session) return false;
+    this.stopSpeaking(guildId);
     for (const entry of session.armedListeners.values()) {
       clearTimeout(entry.timer);
     }
     session.armedListeners.clear();
     this.sessions.delete(guildId);
-    try {
-      session.player.stop(true);
-    } catch {
-      // ignore
+    if (this.lastActiveGuildId === guildId) {
+      this.lastActiveGuildId = null;
     }
     try {
       session.connection.destroy();
@@ -273,7 +349,7 @@ export class VoiceManager {
     }
 
     const armedAtStart = session.armedListeners.get(userId) || null;
-    // In PTT mode, ignore every user who has NOT explicitly clicked "Falar com Gemini" or /falar
+    // In PTT mode, ignore every user who has NOT explicitly armed their mic (button / F8 / /falar)
     if (this.voiceMode === 'ptt' && !armedAtStart) {
       return;
     }
@@ -443,24 +519,30 @@ export class VoiceManager {
     const replyText = result.reply || '';
     if (!replyText) return;
 
+    // Fire Discord text reply AND streaming TTS IN PARALLEL so text network round-trip never delays voice!
+    let textPromise = Promise.resolve();
     if (parsed.visibility === 'PRIVATE' && member?.user) {
-      await member.user
+      textPromise = member.user
         .send(`🎙️ **Você (voz privada):** ${parsed.prompt}\n✨ **Gemini:** ${replyText.slice(0, 1800)}`)
         .catch(() => {});
     } else if (session.textChannel) {
       const mcTag = result.linkedMinecraftName ? ` (${result.linkedMinecraftName})` : '';
-      await session.textChannel
+      textPromise = session.textChannel
         .send(`🎙️ **${username}${mcTag}:** ${parsed.prompt}\n✨ **Gemini:** ${replyText.slice(0, 1800)}`)
         .catch(() => {});
     }
 
-    let ttsMs = 0;
+    let ttsFirstAudioMs = 0;
+    let ttsPromise = Promise.resolve();
     if (this.ttsEnabled && parsed.visibility === 'PUBLIC') {
-      ttsMs = await this.speakText(session, replyText);
+      ttsPromise = this.speakText(session, replyText).then((ms) => {
+        ttsFirstAudioMs = ms;
+      });
     }
 
+    await Promise.allSettled([textPromise, ttsPromise]);
     console.log(
-      `[Voice] Respondido em ${Date.now() - t0}ms (STT=${sttMs}ms, Gemini=${bridgeMs}ms, TTS=${ttsMs}ms).`
+      `[Voice] Ate comecar a falar: ${Date.now() - t0}ms (STT=${sttMs}ms, Gemini=${bridgeMs}ms, TTS_1o_audio=${ttsFirstAudioMs}ms).`
     );
   }
 
@@ -536,25 +618,25 @@ export class VoiceManager {
     }
   }
 
-  async speakText(session, text) {
-    const t0 = Date.now();
-    try {
-      const ttsWav = await this.audioClient.synthesizeSpeech(text);
-      this.enqueueWavPlayback(session, ttsWav);
-      return Date.now() - t0;
-    } catch (err) {
-      console.error('[VoiceManager] Falha no Gemini TTS (resposta enviada em texto):', err.message);
-      if (session.textChannel) {
-        await session.textChannel
-          .send(`⚠️ [Gemini TTS] Nao foi possivel gerar audio (${err.message.slice(0, 140)}).`)
-          .catch(() => {});
+  /**
+   * Speaks text via real-time SSE streaming TTS (starts playback as soon as the first ~120ms arrives).
+   * Resolves with Time-To-First-Audio in milliseconds.
+   */
+  speakText(session, text) {
+    return new Promise((resolve) => {
+      session.playbackQueue.push({
+        type: 'stream_text',
+        text,
+        onStarted: (info) => resolve(info?.firstAudioMs || 0),
+      });
+      if (!session.isPlaying) {
+        this._drainPlaybackQueue(session);
       }
-      return Date.now() - t0;
-    }
+    });
   }
 
   enqueueWavPlayback(session, wavBuffer) {
-    session.playbackQueue.push(wavBuffer);
+    session.playbackQueue.push({ type: 'wav', wavBuffer });
     if (!session.isPlaying) {
       this._drainPlaybackQueue(session);
     }
@@ -569,14 +651,22 @@ export class VoiceManager {
       return;
     }
 
-    const wavBuffer = session.playbackQueue.shift();
+    const item = session.playbackQueue.shift();
     session.isPlaying = true;
 
+    if (item.type === 'stream_text') {
+      this._playStreamingText(session, item.text, item.onStarted).catch((err) => {
+        console.error('[VoiceManager] Erro inesperado no streaming TTS:', err.message);
+      });
+      return;
+    }
+
+    // Legacy unary WAV buffer playback
     this.musicManager?.pauseForTts(session.guildId);
     session.connection.subscribe(session.player);
 
     try {
-      const pcm48kStereo = wavToPcm48kStereo(wavBuffer);
+      const pcm48kStereo = wavToPcm48kStereo(item.wavBuffer);
       const resource = createAudioResource(Readable.from([pcm48kStereo]), {
         inputType: StreamType.Raw,
       });
@@ -585,6 +675,136 @@ export class VoiceManager {
       console.error('[VoiceManager] Erro ao decodificar WAV TTS para reproducao:', err.message);
       session.isPlaying = false;
       this._drainPlaybackQueue(session);
+    }
+  }
+
+  async _playStreamingText(session, text, onStarted) {
+    const t0 = Date.now();
+    const abortController = new AbortController();
+    const passThrough = new PassThrough();
+    const upsampler = new StreamingPcmUpsampler(24000, 1);
+
+    session.currentTtsAbort = abortController;
+    session.currentTtsStream = passThrough;
+
+    let startedPlayback = false;
+    let notifiedCaller = false;
+    const prebufferChunks = [];
+    let prebufferBytes = 0;
+
+    const notifyOnce = (info) => {
+      if (!notifiedCaller) {
+        notifiedCaller = true;
+        onStarted?.(info);
+      }
+    };
+
+    const startPlayback = () => {
+      if (startedPlayback || abortController.signal.aborted) return;
+      startedPlayback = true;
+      this.musicManager?.pauseForTts(session.guildId);
+      session.connection.subscribe(session.player);
+
+      for (const buf of prebufferChunks) {
+        if (!passThrough.destroyed && !passThrough.writableEnded) {
+          passThrough.write(buf);
+        }
+      }
+      prebufferChunks.length = 0;
+
+      const resource = createAudioResource(passThrough, {
+        inputType: StreamType.Raw,
+      });
+      session.player.play(resource);
+      notifyOnce({ ok: true, firstAudioMs: Date.now() - t0 });
+    };
+
+    try {
+      const stats = await this.audioClient.streamSpeech(text, {
+        signal: abortController.signal,
+        onPcmChunk: (pcmChunk, sampleRate, channels) => {
+          if (abortController.signal.aborted) return;
+          upsampler.configure(sampleRate, channels);
+          const pcm48k = upsampler.push(pcmChunk);
+          if (pcm48k.length === 0) return;
+
+          if (!startedPlayback) {
+            prebufferChunks.push(pcm48k);
+            prebufferBytes += pcm48k.length;
+            if (prebufferBytes >= STREAM_PREBUFFER_BYTES) {
+              startPlayback();
+            }
+          } else if (!passThrough.destroyed && !passThrough.writableEnded) {
+            passThrough.write(pcm48k);
+          }
+        },
+      });
+
+      if (abortController.signal.aborted) {
+        passThrough.destroy();
+        notifyOnce({ ok: false, aborted: true, firstAudioMs: Date.now() - t0 });
+        return;
+      }
+
+      const tail = upsampler.flush();
+      if (tail.length > 0) {
+        if (!startedPlayback) {
+          prebufferChunks.push(tail);
+          prebufferBytes += tail.length;
+        } else if (!passThrough.destroyed && !passThrough.writableEnded) {
+          passThrough.write(tail);
+        }
+      }
+
+      // Flush short utterances (< 120ms) that completed before hitting STREAM_PREBUFFER_BYTES
+      if (!startedPlayback && prebufferBytes > 0) {
+        startPlayback();
+      }
+
+      if (!passThrough.destroyed && !passThrough.writableEnded) {
+        passThrough.end();
+      }
+
+      console.log(
+        `[Voice TTS] 1o audio em ${stats.firstChunkMs}ms | download total ${stats.totalMs}ms (modelo=${stats.model}, streaming=${stats.streamed ? 'ON' : 'OFF'}).`
+      );
+
+      if (!startedPlayback) {
+        // Edge case: stream returned no playable PCM frames
+        session.isPlaying = false;
+        session.currentTtsAbort = null;
+        session.currentTtsStream = null;
+        notifyOnce({ ok: false, firstAudioMs: Date.now() - t0 });
+        this._drainPlaybackQueue(session);
+      } else {
+        session.currentTtsAbort = null;
+      }
+    } catch (err) {
+      if (session.currentTtsAbort === abortController) {
+        session.currentTtsAbort = null;
+      }
+      if (abortController.signal.aborted || err?.name === 'AbortError') {
+        passThrough.destroy();
+        notifyOnce({ ok: false, aborted: true, firstAudioMs: Date.now() - t0 });
+        return;
+      }
+
+      console.error('[VoiceManager] Falha no Gemini TTS (resposta enviada em texto):', err.message);
+      if (session.textChannel) {
+        await session.textChannel
+          .send(`⚠️ [Gemini TTS] Nao foi possivel gerar audio (${err.message.slice(0, 140)}).`)
+          .catch(() => {});
+      }
+
+      if (!startedPlayback) {
+        passThrough.destroy();
+        session.isPlaying = false;
+        session.currentTtsStream = null;
+        notifyOnce({ ok: false, firstAudioMs: Date.now() - t0 });
+        this._drainPlaybackQueue(session);
+      } else if (!passThrough.destroyed && !passThrough.writableEnded) {
+        passThrough.end();
+      }
     }
   }
 }

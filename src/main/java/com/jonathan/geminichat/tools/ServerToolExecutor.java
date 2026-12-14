@@ -2,6 +2,7 @@ package com.jonathan.geminichat.tools;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.jonathan.geminichat.bridge.DiscordActionBridge;
 import com.jonathan.geminichat.config.GeminiConfig;
 import com.jonathan.geminichat.context.GameContextCollector;
 import com.jonathan.geminichat.gemini.GeminiClient;
@@ -20,13 +21,14 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /**
- * Exposes live Forge 1.20.1 server, vision, and OP tools to Gemini via Function Calling.
+ * Exposes live Forge 1.20.1 server, vision, Discord music, and OP tools to Gemini via Function Calling.
  * Supports both in-game players and Discord users (linked online, linked offline OP, or unlinked).
  */
 public final class ServerToolExecutor {
@@ -35,33 +37,39 @@ public final class ServerToolExecutor {
     private final MinecraftServer server;
     private final UUID requesterUuid; // nullable if unlinked Discord user
     private final String requesterName;
+    private final String requesterDiscordId; // nullable if unlinked Minecraft player
     private final boolean requesterIsOp;
     private final boolean enableOpTools;
     private final int opPermissionLevel;
     private final boolean enableRaycastVision;
     private final boolean enableScreenCapture;
     private final ScreenCaptureManager screenCaptureManager;
+    private final DiscordActionBridge actionBridge;
 
     public ServerToolExecutor(
             MinecraftServer server,
             UUID requesterUuid,
             String requesterName,
+            String requesterDiscordId,
             boolean requesterIsOp,
             boolean enableOpTools,
             int opPermissionLevel,
             boolean enableRaycastVision,
             boolean enableScreenCapture,
-            ScreenCaptureManager screenCaptureManager
+            ScreenCaptureManager screenCaptureManager,
+            DiscordActionBridge actionBridge
     ) {
         this.server = server;
         this.requesterUuid = requesterUuid;
         this.requesterName = requesterName;
+        this.requesterDiscordId = requesterDiscordId;
         this.requesterIsOp = requesterIsOp;
         this.enableOpTools = enableOpTools;
         this.opPermissionLevel = opPermissionLevel;
         this.enableRaycastVision = enableRaycastVision;
         this.enableScreenCapture = enableScreenCapture;
         this.screenCaptureManager = screenCaptureManager;
+        this.actionBridge = actionBridge;
     }
 
     /**
@@ -84,8 +92,24 @@ public final class ServerToolExecutor {
         boolean includeVision = filter == null || filter.needsVision();
         boolean includeScreen = filter == null || filter.needsScreenCapture();
         boolean includeOp = filter == null || filter.needsOpAction();
+        boolean includeMusic = filter == null || filter.needsDiscordMusic();
 
         JsonArray declarations = new JsonArray();
+
+        if (includeMusic && actionBridge != null) {
+            JsonObject musicProps = new JsonObject();
+            musicProps.add("action", stringProperty(
+                    "Acao de musica no Discord: 'play' (buscar e tocar musica/link), 'pause', 'resume', 'skip', 'stop', 'volume', ou 'queue'."));
+            musicProps.add("query", stringProperty(
+                    "Nome da musica, artista ou link do YouTube/SoundCloud (obrigatorio quando action='play')."));
+            musicProps.add("volume", integerProperty(
+                    "Nivel de volume de 0 a 150 (usado quando action='volume')."));
+            declarations.add(declareFunction(
+                    "control_discord_music",
+                    "Controla a musica online na call do Discord (tocar, pausar, retomar, pular, parar, ajustar volume ou ver a fila). Funciona diretamente do chat do Minecraft ou do Discord.",
+                    objectSchema(musicProps, "action")
+            ));
+        }
 
         if (includeGameInfo) {
             declarations.add(declareFunction(
@@ -207,11 +231,60 @@ public final class ServerToolExecutor {
 
                 case "run_server_command" -> GeminiClient.ToolResult.json(executeRunServerCommand(safeArgs));
 
+                case "control_discord_music" -> GeminiClient.ToolResult.json(executeControlDiscordMusic(safeArgs));
+
                 default -> GeminiClient.ToolResult.json(errorJson("Ferramenta desconhecida: " + functionName));
             };
         } catch (Exception e) {
             LOGGER.warn("Erro ao executar ferramenta '{}' para {}", functionName, requesterName, e);
             return GeminiClient.ToolResult.json(errorJson("Erro ao executar ferramenta: " + e.getMessage()));
+        }
+    }
+
+    private JsonObject executeControlDiscordMusic(JsonObject args) {
+        if (actionBridge == null) {
+            return errorJson("Ponte de acoes com o Discord indisponivel no servidor.");
+        }
+        String action = args.has("action") && !args.get("action").isJsonNull()
+                ? args.get("action").getAsString().trim().toLowerCase(Locale.ROOT)
+                : "play";
+        String query = args.has("query") && !args.get("query").isJsonNull()
+                ? args.get("query").getAsString().trim()
+                : "";
+
+        if ("play".equals(action) && query.isEmpty()) {
+            return errorJson("Informe o nome da musica ou link no parametro 'query'.");
+        }
+
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", action);
+        if (!query.isEmpty()) {
+            payload.addProperty("query", query);
+        }
+        if (args.has("volume") && !args.get("volume").isJsonNull()) {
+            try {
+                payload.addProperty("volume", args.get("volume").getAsInt());
+            } catch (Exception ignored) {
+            }
+        }
+        if (requesterDiscordId != null && !requesterDiscordId.isBlank()) {
+            payload.addProperty("discordUserId", requesterDiscordId);
+        }
+        payload.addProperty("requestedBy", requesterName);
+
+        try {
+            DiscordActionBridge.ActionResult result = actionBridge
+                    .dispatch("discord_music", payload, 15)
+                    .get(16, TimeUnit.SECONDS);
+            JsonObject out = new JsonObject();
+            out.addProperty("ok", result.ok());
+            out.addProperty("message", result.message());
+            if (result.data() != null) {
+                out.add("details", result.data());
+            }
+            return out;
+        } catch (Exception e) {
+            return errorJson("Falha ao controlar musica no Discord: " + e.getMessage());
         }
     }
 
@@ -464,6 +537,13 @@ public final class ServerToolExecutor {
     private static JsonObject stringProperty(String description) {
         JsonObject prop = new JsonObject();
         prop.addProperty("type", "STRING");
+        prop.addProperty("description", description);
+        return prop;
+    }
+
+    private static JsonObject integerProperty(String description) {
+        JsonObject prop = new JsonObject();
+        prop.addProperty("type", "INTEGER");
         prop.addProperty("description", description);
         return prop;
     }

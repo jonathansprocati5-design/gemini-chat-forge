@@ -1,13 +1,13 @@
-# Gemini Chat — Bot de Voz, Música Online & Imagens no Discord (`v2.3.0`)
+# Gemini Chat — Bot de Voz, Música Online & Imagens no Discord (`v2.4.0`)
 
-Bot companheiro em **Node.js** que se conecta à ponte HTTP local do mod **Gemini Chat (Forge 1.20.1)** para compartilhar a mesma memória de conversa, contexto sob demanda do Minecraft, visão 3D, captura de tela opcional, ferramentas do servidor e **música online na call**.
+Bot companheiro em **Node.js** que se conecta à ponte HTTP bidirecional do mod **Gemini Chat (Forge 1.20.1)** para compartilhar a mesma memória de conversa, contexto sob demanda do Minecraft, visão 3D, captura de tela opcional, **tecla de atalho no teclado**, **streaming TTS em tempo real** e **música online na call (controlável direto de dentro do Minecraft!)**.
 
 ## Requisitos
 
 - **Node.js 18.18+** (recomendado **Node.js 22 LTS**)
-- Mod **Gemini Chat v2.3.0+** rodando no servidor Minecraft Forge 1.20.1 com a ponte ativada (`/gemini bridge gentoken`)
-- **Para voz do Gemini (STT/TTS) e prints:** zero dependências externas de sistema (conversão de áudio em JS puro + `opusscript`, `@noble/ciphers` e `@snazzah/davey` já vêm no `npm install`).
-- **Para tocar música online na call (`/play` e voz):** instale **`yt-dlp`** e **`ffmpeg`** no computador onde o bot roda:
+- Mod **Gemini Chat v2.4.0+** rodando no servidor Minecraft Forge 1.20.1 com a ponte ativada (`/gemini bridge gentoken`)
+- **Para voz do Gemini (STT + Streaming TTS em tempo real) e prints:** zero dependências externas de sistema (conversão PCM em JS puro + `opusscript`, `@noble/ciphers` e `@snazzah/davey` já vêm no `npm install`).
+- **Para tocar música online na call (`/play`, `/gemini play` no Minecraft e voz):** instale **`yt-dlp`** e **`ffmpeg`** no computador onde o bot roda:
   - **Windows (PowerShell):**
     ```powershell
     winget install yt-dlp.yt-dlp Gyan.FFmpeg
@@ -45,47 +45,34 @@ Bot companheiro em **Node.js** que se conecta à ponte HTTP local do mod **Gemin
    npm start
    ```
 
-## Modo Botão / Push-to-Talk (`VOICE_MODE=ptt` — Padrão da v2.3.0)
+## Tecla de Atalho sem Abrir o Discord (`VOICE_MODE=ptt`)
 
-Por padrão, o bot **não captura nem transcreve** a conversa normal dos amigos na call (0% de uso de API e sem spam no terminal):
-- Ao rodar `/join`, o bot posta um **Painel de Voz com botões**:
-  - **🎙️ Falar com Gemini** — escuta apenas **a sua próxima frase** (janela de 15s) e responde na call!
-  - **🔒 Falar Privado** — escuta sua próxima frase e envia a resposta só na sua DM.
-  - **⏹️ Parar Fala** — interrompe o Gemini imediatamente caso ele esteja falando.
-  - **⏯️ Música** / **⏭️ Pular** — controla a música com 1 clique.
-- Você também pode usar `/falar` (ou `/falar privado:true`) em qualquer canal.
-- Se preferir voltar para palavra-chave automática, use `/voice-mode wakeword` (ou `/voice-mode always`).
+Por padrão, o bot **não captura nem transcreve** a conversa normal dos amigos na call (0% de uso de API e sem spam no terminal). Para abrir o microfone do Gemini sem dar Alt+Tab pro Discord:
 
-## Voz e Tom/Estilo do Gemini na Call (`/voice`)
+1. **Tecla nativa dentro do Minecraft (melhor opção — funciona para todos os jogadores com o mod no cliente):**
+   - Vincule sua conta 1 vez: `/gemini link` no Minecraft → `/link <CODIGO>` no Discord.
+   - Aperte **`F8`** (falar público) ou **`F9`** (falar privado) dentro do Minecraft! Você pode trocar a tecla em **Opções → Controles → Gemini Chat** (aceita até botões laterais do mouse).
+2. **Atalho Global no Windows (`atalho-teclado.bat` — funciona em qualquer tela/jogo, sem mod no cliente):**
+   - Com o bot rodando (`npm start`), dê dois cliques em **`atalho-teclado.bat`**.
+   - Aperte **`F8`** (configurável em `HOTKEY_KEY` no `.env`) para abrir o microfone com um beep sutil, ou **`Shift+F8`** para interromper a fala do Gemini.
+3. **Painel de Botões no Discord (`/join`) ou `/falar`:**
+   - Botões **🎙️ Falar com Gemini**, **🔒 Falar Privado**, **⏹️ Parar Fala**, **⏯️ Música** e **⏭️ Pular**.
 
-Você pode escolher entre as **30 vozes prontas** do Gemini (14 femininas e 16 masculinas, ou um ID customizado do Google AI Studio) e ainda definir um **tom/estilo de fala** ao vivo no Discord — tudo salvo automaticamente em `voice-settings.json`:
+## Voz Ultra-Rápida (Streaming SSE) e Tom/Estilo (`/voice`)
 
-- `/voice set voz:<nome> estilo:<tom> [testar:true|false]` — troca a voz e/ou o estilo na hora (com autocompletar e frase de teste imediata se o bot estiver na call!).
-  - Exemplos de estilo: `animado e amigavel`, `serio, tenso e dramatico como sobrevivente de apocalipse zumbi`, `sussurrando com suspense`, `narrador epico de filme`, `neutro` (para limpar o estilo).
-- `/voice list` — mostra todas as 30 vozes prontas com descrição.
-- `/voice status` — mostra a voz, o estilo e o modelo TTS ativos.
-- `/voice reset` — volta para a voz padrão (`Kore`) e estilo neutro.
+- O bot usa **`TTS_STREAMING=true`** por padrão (`:streamGenerateContent?alt=sse` no Gemini 3.8 TTS), começando a falar na call assim que chegam os primeiros ~120ms de áudio, em paralelo com o texto no canal!
+- Você pode escolher entre as **30 vozes prontas** do Gemini e um **tom/estilo de fala** ao vivo — tudo salvo em `voice-settings.json`:
+  - `/voice set voz:<nome> estilo:<tom> [testar:true|false]`
+  - `/voice list` | `/voice status` | `/voice reset`
 
-## Música Online na Call (Comandos e Voz)
+## Música Online na Call (Discord + Minecraft!)
 
-Quando o Gemini precisar falar uma resposta na call enquanto uma música estiver tocando, o bot **pausa a música automaticamente**, fala a resposta e **retoma a música exatamente de onde parou**.
+Quando o Gemini precisar falar enquanto uma música estiver tocando, o bot **pausa a música automaticamente**, fala a resposta e **retoma a música exatamente de onde parou**.
 
-### Comandos Slash
-- `/play <busca ou link>` — entra na sua call automaticamente, busca online (YouTube, SoundCloud, links e playlists de até 20 faixas) e toca/enfileira.
-- `/pause` / `/resume` — pausa ou retoma a música.
-- `/skip` — pula para a próxima da fila.
-- `/stop` — para a música e limpa a fila.
-- `/queue` — mostra o que está tocando, volume e a fila.
-- `/volume <0-150>` — ajusta o volume em tempo real.
+### Direto de dentro do Minecraft (v2.4.0)
+- Comandos instantâneos: `/gemini play <busca ou link>`, `/gemini music pause|resume|skip|stop|queue|volume <0-150>`
+- Pelo chat com a IA: `@gemini /play Linkin Park`, `@gemini toca uma música de terror`, `@gemini pula a música`, `@gemini volume 40`
 
-### Por voz na call (clicando em **🎙️ Falar com Gemini** ou em modo `wakeword`)
-- *"toca Linkin Park In The End"* (ou *"coloca música de apocalipse"*)
-- *"pausa a música"* / *"continua a música"*
-- *"pula a música"* / *"para a música"*
-- *"volume 40"*
-- *"qual música está tocando?"*
-
-## Dicas de uso (Minecraft + Visão)
-
-- **Vincular conta:** rode `/gemini link` no Minecraft e depois `/link <CODIGO>` no Discord. Com a conta vinculada, você pode falar *"olha minha tela"* ou *"o que eu estou mirando?"* e ele consulta seu jogador ao vivo (e **só** consulta o jogo quando você pede!).
-- **Prints no Discord:** cole um print no chat marcando `@Bot`, escrevendo `@gemini-public` / `@gemini-private`, usando `/ask` ou enviando no canal configurado em `AUTO_CHAT_CHANNEL_ID`.
+### No Discord (Slash e Voz)
+- `/play <busca ou link>`, `/pause`, `/resume`, `/skip`, `/stop`, `/queue`, `/volume <0-150>`
+- Por voz (apertando `F8` ou clicando em **🎙️ Falar com Gemini**): *"toca Linkin Park"*, *"pausa a música"*, *"pula"*, *"volume 40"*, *"qual música está tocando?"*

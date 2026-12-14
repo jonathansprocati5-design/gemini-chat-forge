@@ -1,5 +1,6 @@
 /**
- * HTTP client communicating with the Minecraft Forge GeminiChat mod's local bridge.
+ * HTTP client communicating with the Minecraft Forge mod's embedded GeminiBridgeServer.
+ * Supports chat, linking, memory clear, AND bidirectional action polling (PTT & Discord music from Minecraft).
  */
 export class BridgeClient {
   constructor({ bridgeUrl, bridgeToken }) {
@@ -7,51 +8,41 @@ export class BridgeClient {
     this.bridgeToken = String(bridgeToken || '').trim();
   }
 
-  async _request(method, path, body = undefined, timeoutMs = 45000) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+  async _request(path, method = 'GET', body = null, signal = undefined) {
+    const headers = {
+      Authorization: `Bearer ${this.bridgeToken}`,
+    };
+    const options = { method, headers, signal };
+    if (body !== null) {
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+
+    const res = await fetch(`${this.bridgeUrl}${path}`, options);
+    const text = await res.text();
+    let json = {};
     try {
-      const res = await fetch(`${this.bridgeUrl}${path}`, {
-        method,
-        headers: {
-          Authorization: `Bearer ${this.bridgeToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-        signal: controller.signal,
-      });
+      json = text ? JSON.parse(text) : {};
+    } catch {
+      json = { success: false, error: `Resposta invalida da ponte Minecraft (HTTP ${res.status})` };
+    }
+    return { status: res.status, ok: res.ok, data: json };
+  }
 
-      const text = await res.text();
-      let json = {};
-      try {
-        json = text ? JSON.parse(text) : {};
-      } catch {
-        json = { success: false, error: text };
+  async health() {
+    try {
+      const { ok, data, status } = await this._request('/api/v1/health', 'GET');
+      if (!ok) {
+        return { ok: false, error: data.error || `HTTP ${status}` };
       }
-
-      if (!res.ok && json.success === undefined) {
-        return { success: false, status: res.status, error: json.error || `HTTP ${res.status}` };
-      }
-      return { status: res.status, ...json };
+      return data;
     } catch (err) {
-      if (err?.name === 'AbortError') {
-        return { success: false, error: 'Tempo esgotado conectando ao servidor Minecraft.' };
-      }
-      return {
-        success: false,
-        error: `Nao foi possivel conectar a ponte do servidor Minecraft (${this.bridgeUrl}): ${err.message}`,
-      };
-    } finally {
-      clearTimeout(timer);
+      return { ok: false, error: err.message };
     }
   }
 
-  health() {
-    return this._request('GET', '/api/v1/health', undefined, 5000);
-  }
-
-  chat({ prompt, discordUserId, discordUsername, visibility = 'PUBLIC', source = 'discord_chat', attachments = [] }) {
-    return this._request('POST', '/api/v1/chat', {
+  async chat({ prompt, discordUserId, discordUsername, visibility = 'PUBLIC', source = 'discord_chat', attachments = [] }) {
+    const { data, status } = await this._request('/api/v1/chat', 'POST', {
       prompt,
       discordUserId,
       discordUsername,
@@ -59,21 +50,60 @@ export class BridgeClient {
       source,
       attachments,
     });
+    if (data.success === undefined) {
+      return { success: false, error: data.error || `HTTP ${status}` };
+    }
+    return data;
   }
 
-  linkAccount({ code, discordUserId, discordUsername }) {
-    return this._request('POST', '/api/v1/link', {
+  async linkAccount({ code, discordUserId, discordUsername }) {
+    const { data, status } = await this._request('/api/v1/link', 'POST', {
       code,
       discordUserId,
       discordUsername,
     });
+    if (!data.success) {
+      return { success: false, error: data.error || `HTTP ${status}` };
+    }
+    return data;
   }
 
-  unlinkAccount({ discordUserId }) {
-    return this._request('POST', '/api/v1/unlink', { discordUserId });
+  async unlinkAccount({ discordUserId }) {
+    const { data } = await this._request('/api/v1/unlink', 'POST', { discordUserId });
+    return data;
   }
 
-  clearMemory({ discordUserId, scope = 'private' }) {
-    return this._request('POST', '/api/v1/memory/clear', { discordUserId, scope });
+  async clearMemory({ discordUserId, scope = 'private' }) {
+    const { data, status } = await this._request('/api/v1/memory/clear', 'POST', {
+      discordUserId,
+      scope,
+    });
+    if (!data.success) {
+      return { success: false, error: data.error || `HTTP ${status}` };
+    }
+    return data;
+  }
+
+  async pollActions({ signal } = {}) {
+    const { ok, data, status } = await this._request('/api/v1/actions/poll', 'GET', null, signal);
+    if (!ok) {
+      throw new Error(data.error || `HTTP ${status}`);
+    }
+    return Array.isArray(data.actions) ? data.actions : [];
+  }
+
+  async reportActionResult({ id, ok, message, data = null }) {
+    try {
+      const res = await this._request('/api/v1/actions/result', 'POST', {
+        id,
+        ok: Boolean(ok),
+        message: String(message || ''),
+        data,
+      });
+      return res.ok;
+    } catch (err) {
+      console.warn(`[Bridge] Falha ao enviar resultado da acao ${id}: ${err.message}`);
+      return false;
+    }
   }
 }

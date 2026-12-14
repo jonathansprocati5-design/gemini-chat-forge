@@ -1,6 +1,7 @@
 /**
  * Pure-JS PCM / WAV audio helpers for Discord 48kHz stereo capture/playback and Gemini STT/TTS.
- * Zero external ffmpeg dependency required!
+ * Supports both full WAV buffers and real-time chunk-by-chunk SSE streaming PCM upsampling
+ * with zero external ffmpeg dependency required!
  */
 
 /**
@@ -94,8 +95,21 @@ export function isWavBuffer(buf) {
 }
 
 /**
+ * Extracts sample rate from a MIME string like "audio/L16;codec=pcm;rate=24000".
+ *
+ * @param {string} mimeType
+ * @param {number} fallback
+ * @returns {number}
+ */
+export function parseSampleRateFromMime(mimeType, fallback = 24000) {
+  const rateMatch = /rate=(\d+)/i.exec(String(mimeType || ''));
+  const parsed = rateMatch ? Number.parseInt(rateMatch[1], 10) : fallback;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
  * Ensures TTS audio returned by Gemini is a playable WAV buffer.
- * Gemini 3.8 TTS returns WAV directly; legacy TTS models return 24kHz 16-bit mono PCM.
+ * Gemini 3.8 TTS unary returns WAV directly; streaming & legacy TTS return 24kHz 16-bit mono PCM.
  *
  * @param {Buffer} audioBytes
  * @param {string} mimeType
@@ -105,9 +119,205 @@ export function ensureWavBuffer(audioBytes, mimeType = '') {
   if (isWavBuffer(audioBytes)) {
     return audioBytes;
   }
-  const rateMatch = /rate=(\d+)/i.exec(String(mimeType));
-  const sampleRate = rateMatch ? Number.parseInt(rateMatch[1], 10) : 24000;
+  const sampleRate = parseSampleRateFromMime(mimeType, 24000);
   return pcmToWav(audioBytes, sampleRate, 1);
+}
+
+/**
+ * If a chunk begins with a RIFF/WAVE header, strips it and extracts the PCM metadata & payload.
+ * Otherwise treats the entire buffer as raw headerless 16-bit LE PCM.
+ *
+ * @param {Buffer} chunk
+ * @param {number} defaultSampleRate
+ * @param {number} defaultChannels
+ * @returns {{ pcmData: Buffer, sampleRate: number, channels: number, hadWavHeader: boolean }}
+ */
+export function stripWavHeaderIfPresent(chunk, defaultSampleRate = 24000, defaultChannels = 1) {
+  if (!isWavBuffer(chunk)) {
+    return {
+      pcmData: chunk,
+      sampleRate: defaultSampleRate,
+      channels: defaultChannels,
+      hadWavHeader: false,
+    };
+  }
+
+  let sampleRate = defaultSampleRate;
+  let channels = defaultChannels;
+  let pcmData = chunk;
+
+  let offset = 12;
+  while (offset + 8 <= chunk.length) {
+    const chunkId = chunk.subarray(offset, offset + 4).toString('ascii');
+    const chunkSize = chunk.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(chunk.length, dataStart + chunkSize);
+
+    if (chunkId === 'fmt ' && dataEnd - dataStart >= 16) {
+      channels = chunk.readUInt16LE(dataStart + 2);
+      sampleRate = chunk.readUInt32LE(dataStart + 4);
+    } else if (chunkId === 'data') {
+      // In streaming WAV chunks, chunkSize may exceed this first chunk's length — take rest of buffer
+      pcmData = chunk.subarray(dataStart);
+      break;
+    }
+
+    offset = dataStart + chunkSize + (chunkSize % 2);
+  }
+
+  return { pcmData, sampleRate, channels, hadWavHeader: true };
+}
+
+/**
+ * Stateful streaming PCM upsampler converting arbitrary chunks of 16-bit signed LE PCM
+ * (typically 24kHz mono from Gemini 3.8 SSE streaming TTS) into 48kHz stereo PCM
+ * for @discordjs/voice StreamType.Raw with seamless zero-click chunk boundaries.
+ */
+export class StreamingPcmUpsampler {
+  constructor(sampleRate = 24000, channels = 1) {
+    this.sampleRate = sampleRate;
+    this.channels = channels;
+    this.prevSample = 0;
+    this.hasPrev = false;
+    this.carryByte = null;
+  }
+
+  configure(sampleRate, channels) {
+    if (sampleRate > 0) this.sampleRate = sampleRate;
+    if (channels === 1 || channels === 2) this.channels = channels;
+  }
+
+  /**
+   * Processes one raw 16-bit LE PCM chunk and returns 48kHz stereo PCM immediately.
+   *
+   * @param {Buffer} rawChunk
+   * @returns {Buffer}
+   */
+  push(rawChunk) {
+    if (!rawChunk || rawChunk.length === 0) {
+      return Buffer.alloc(0);
+    }
+
+    let pcm = rawChunk;
+    if (this.carryByte !== null) {
+      pcm = Buffer.concat([this.carryByte, rawChunk]);
+      this.carryByte = null;
+    }
+
+    const bytesPerFrame = this.channels * 2;
+    const remainder = pcm.length % bytesPerFrame;
+    if (remainder !== 0) {
+      this.carryByte = Buffer.from(pcm.subarray(pcm.length - remainder));
+      pcm = pcm.subarray(0, pcm.length - remainder);
+    }
+
+    const srcFrames = Math.floor(pcm.length / bytesPerFrame);
+    if (srcFrames === 0) {
+      return Buffer.alloc(0);
+    }
+
+    // Fast path 1: 24kHz mono -> 48kHz stereo (official Gemini 3.8 streaming TTS default)
+    // Produces bit-for-bit identical linear interpolation regardless of chunk boundaries!
+    if (this.sampleRate === 24000 && this.channels === 1) {
+      if (!this.hasPrev) {
+        const out = Buffer.allocUnsafe((srcFrames * 2 - 1) * 4);
+        let prev = pcm.readInt16LE(0);
+        out.writeInt16LE(prev, 0);
+        out.writeInt16LE(prev, 2);
+        let outOffset = 4;
+        for (let i = 1; i < srcFrames; i++) {
+          const curr = pcm.readInt16LE(i * 2);
+          const mid = Math.round((prev + curr) * 0.5);
+          out.writeInt16LE(mid, outOffset);
+          out.writeInt16LE(mid, outOffset + 2);
+          out.writeInt16LE(curr, outOffset + 4);
+          out.writeInt16LE(curr, outOffset + 6);
+          outOffset += 8;
+          prev = curr;
+        }
+        this.prevSample = prev;
+        this.hasPrev = true;
+        return out;
+      }
+
+      const out = Buffer.allocUnsafe(srcFrames * 2 * 4);
+      let prev = this.prevSample;
+      for (let i = 0; i < srcFrames; i++) {
+        const curr = pcm.readInt16LE(i * 2);
+        const mid = Math.round((prev + curr) * 0.5);
+        const base = i * 8;
+        out.writeInt16LE(mid, base);
+        out.writeInt16LE(mid, base + 2);
+        out.writeInt16LE(curr, base + 4);
+        out.writeInt16LE(curr, base + 6);
+        prev = curr;
+      }
+      this.prevSample = prev;
+      return out;
+    }
+
+    // Fast path 2: 48kHz mono -> 48kHz stereo
+    if (this.sampleRate === 48000 && this.channels === 1) {
+      const out = Buffer.allocUnsafe(srcFrames * 4);
+      for (let i = 0; i < srcFrames; i++) {
+        const sample = pcm.readInt16LE(i * 2);
+        const base = i * 4;
+        out.writeInt16LE(sample, base);
+        out.writeInt16LE(sample, base + 2);
+      }
+      return out;
+    }
+
+    // Fast path 3: already 48kHz stereo
+    if (this.sampleRate === 48000 && this.channels === 2) {
+      return Buffer.from(pcm);
+    }
+
+    // Generic linear resampling fallback for any other sample rate
+    const targetRate = 48000;
+    const dstFrames = Math.max(1, Math.round((srcFrames * targetRate) / this.sampleRate));
+    const out = Buffer.allocUnsafe(dstFrames * 4);
+    const ratio = this.sampleRate / targetRate;
+
+    for (let i = 0; i < dstFrames; i++) {
+      const srcPos = i * ratio;
+      const idx0 = Math.min(srcFrames - 1, Math.floor(srcPos));
+      const idx1 = Math.min(srcFrames - 1, idx0 + 1);
+      const frac = srcPos - idx0;
+
+      const l0 = pcm.readInt16LE(idx0 * bytesPerFrame);
+      const l1 = pcm.readInt16LE(idx1 * bytesPerFrame);
+      const left = Math.max(-32768, Math.min(32767, Math.round(l0 + (l1 - l0) * frac)));
+
+      let right = left;
+      if (this.channels === 2) {
+        const r0 = pcm.readInt16LE(idx0 * bytesPerFrame + 2);
+        const r1 = pcm.readInt16LE(idx1 * bytesPerFrame + 2);
+        right = Math.max(-32768, Math.min(32767, Math.round(r0 + (r1 - r0) * frac)));
+      }
+
+      out.writeInt16LE(left, i * 4);
+      out.writeInt16LE(right, i * 4 + 2);
+    }
+
+    return out;
+  }
+
+  /**
+   * Emits the final trailing interpolated frame at end-of-stream (for 24kHz mono fast path).
+   *
+   * @returns {Buffer}
+   */
+  flush() {
+    if (this.sampleRate === 24000 && this.channels === 1 && this.hasPrev) {
+      const out = Buffer.allocUnsafe(4);
+      out.writeInt16LE(this.prevSample, 0);
+      out.writeInt16LE(this.prevSample, 2);
+      this.hasPrev = false;
+      return out;
+    }
+    return Buffer.alloc(0);
+  }
 }
 
 /**
@@ -158,37 +368,8 @@ export function wavToPcm48kStereo(wavBuffer) {
     );
   }
 
-  const bytesPerFrame = channels * 2;
-  const srcFrames = Math.floor(pcmData.length / bytesPerFrame);
-  if (srcFrames === 0) {
-    return Buffer.alloc(0);
-  }
-
-  const targetRate = 48000;
-  const dstFrames = Math.max(1, Math.round((srcFrames * targetRate) / sampleRate));
-  const out = Buffer.allocUnsafe(dstFrames * 4);
-  const ratio = sampleRate / targetRate;
-
-  for (let i = 0; i < dstFrames; i++) {
-    const srcPos = i * ratio;
-    const idx0 = Math.min(srcFrames - 1, Math.floor(srcPos));
-    const idx1 = Math.min(srcFrames - 1, idx0 + 1);
-    const frac = srcPos - idx0;
-
-    const l0 = pcmData.readInt16LE(idx0 * bytesPerFrame);
-    const l1 = pcmData.readInt16LE(idx1 * bytesPerFrame);
-    const left = Math.max(-32768, Math.min(32767, Math.round(l0 + (l1 - l0) * frac)));
-
-    let right = left;
-    if (channels === 2) {
-      const r0 = pcmData.readInt16LE(idx0 * bytesPerFrame + 2);
-      const r1 = pcmData.readInt16LE(idx1 * bytesPerFrame + 2);
-      right = Math.max(-32768, Math.min(32767, Math.round(r0 + (r1 - r0) * frac)));
-    }
-
-    out.writeInt16LE(left, i * 4);
-    out.writeInt16LE(right, i * 4 + 2);
-  }
-
-  return out;
+  const upsampler = new StreamingPcmUpsampler(sampleRate, channels);
+  const body = upsampler.push(pcmData);
+  const tail = upsampler.flush();
+  return tail.length > 0 ? Buffer.concat([body, tail]) : body;
 }

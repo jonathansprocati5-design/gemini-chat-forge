@@ -106,13 +106,13 @@ test('GeminiAudioClient sends speechMetadata.style on Gemini 3.8 TTS and falls b
   }
 });
 
-test('GeminiAudioClient falls back to gemini-2.5-flash-preview-tts when 3.8 TTS returns HTTP 429', async () => {
+test('GeminiAudioClient falls back through 3.8-flash-tts to gemini-2.5-flash-preview-tts when 3.8 models return HTTP 429', async () => {
   const hitModels = [];
   const server = http.createServer((req, res) => {
     hitModels.push(req.url);
     req.resume();
     req.on('end', () => {
-      if (req.url.includes('gemini-3.8-flash-lite-tts')) {
+      if (req.url.includes('gemini-3.8-flash')) {
         res.writeHead(429, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: { message: 'Quota exceeded on free tier' } }));
         return;
@@ -145,16 +145,17 @@ test('GeminiAudioClient falls back to gemini-2.5-flash-preview-tts when 3.8 TTS 
     });
     const wav = await client.synthesizeSpeech('Testando fallback');
     assert.ok(wav.length > 44);
-    assert.equal(hitModels.length, 2);
+    assert.equal(hitModels.length, 3);
     assert.ok(hitModels[0].includes('gemini-3.8-flash-lite-tts'));
-    assert.ok(hitModels[1].includes('gemini-2.5-flash-preview-tts'));
+    assert.ok(hitModels[1].includes('gemini-3.8-flash-tts'));
+    assert.ok(hitModels[2].includes('gemini-2.5-flash-preview-tts'));
     assert.equal(client.getVoiceSettings().ttsModel, 'gemini-2.5-flash-preview-tts');
 
-    // Second call must go straight to sticky fallback without retrying the failed 3.8 model
+    // Second call must go straight to sticky fallback without retrying failed 3.8 models
     const wav2 = await client.synthesizeSpeech('Segunda chamada rapida');
     assert.ok(wav2.length > 44);
-    assert.equal(hitModels.length, 3);
-    assert.ok(hitModels[2].includes('gemini-2.5-flash-preview-tts'));
+    assert.equal(hitModels.length, 4);
+    assert.ok(hitModels[3].includes('gemini-2.5-flash-preview-tts'));
   } finally {
     await new Promise((r) => server.close(r));
   }

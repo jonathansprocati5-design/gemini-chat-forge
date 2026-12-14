@@ -69,4 +69,18 @@ class GameQueryDetectorTest {
         GameQueryDetector.Detection tp = GameQueryDetector.analyze("Me teleporta pro spawn", false);
         assertTrue(tp.needsOpAction());
     }
+
+    @Test
+    void discordMusicPromptsTriggerMusicWithoutMinecraftServerState() {
+        GameQueryDetector.Detection slashPlay = GameQueryDetector.analyze("/play Linkin Park In The End", false);
+        assertTrue(slashPlay.needsDiscordMusic());
+        assertTrue(slashPlay.needsAnyTool());
+        assertFalse(slashPlay.needsMinecraftServerState());
+
+        GameQueryDetector.Detection voicePlay = GameQueryDetector.analyze("Toca uma musica de rock por favor", false);
+        assertTrue(voicePlay.needsDiscordMusic());
+
+        GameQueryDetector.Detection skip = GameQueryDetector.analyze("Pula essa musica e coloca volume 40", false);
+        assertTrue(skip.needsDiscordMusic());
+    }
 }

@@ -1,7 +1,9 @@
 package com.jonathan.geminichat.chat;
 
 import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import com.jonathan.geminichat.bridge.AccountLinkStore;
+import com.jonathan.geminichat.bridge.DiscordActionBridge;
 import com.jonathan.geminichat.config.GeminiConfig;
 import com.jonathan.geminichat.context.GameContextCollector;
 import com.jonathan.geminichat.gemini.GeminiClient;
@@ -14,10 +16,13 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -63,14 +68,25 @@ public final class GeminiService {
     private final ConversationMemory memory;
     private final AccountLinkStore accountLinkStore;
     private final ScreenCaptureManager screenCaptureManager;
+    private final DiscordActionBridge actionBridge;
     private final Map<String, Long> lastRequestMillis = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> lastPttMillis = new ConcurrentHashMap<>();
     private final ExecutorService executor;
 
     public GeminiService(AccountLinkStore accountLinkStore, ScreenCaptureManager screenCaptureManager) {
+        this(accountLinkStore, screenCaptureManager, null);
+    }
+
+    public GeminiService(
+            AccountLinkStore accountLinkStore,
+            ScreenCaptureManager screenCaptureManager,
+            DiscordActionBridge actionBridge
+    ) {
         this.geminiClient = new GeminiClient();
         this.memory = new ConversationMemory();
         this.accountLinkStore = accountLinkStore;
         this.screenCaptureManager = screenCaptureManager;
+        this.actionBridge = actionBridge;
         AtomicInteger counter = new AtomicInteger(1);
         this.executor = Executors.newFixedThreadPool(4, runnable -> {
             Thread t = new Thread(runnable, "GeminiChat-Worker-" + counter.getAndIncrement());
@@ -89,6 +105,140 @@ public final class GeminiService {
 
     public ScreenCaptureManager getScreenCaptureManager() {
         return screenCaptureManager;
+    }
+
+    public DiscordActionBridge getDiscordActionBridge() {
+        return actionBridge;
+    }
+
+    /**
+     * Triggered when a player presses the in-game Push-to-Talk hotkey (F8/F9) or runs {@code /gemini falar}.
+     * Arms the player's linked Discord microphone without leaving Minecraft!
+     */
+    public void requestDiscordPttArm(ServerPlayer player, boolean isPrivate) {
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return;
+        }
+        UUID playerUuid = player.getUUID();
+        long now = System.currentTimeMillis();
+        Long prev = lastPttMillis.put(playerUuid, now);
+        if (prev != null && (now - prev) < 400L) {
+            return;
+        }
+
+        if (actionBridge == null || !actionBridge.isBotConnected()) {
+            player.displayClientMessage(
+                    Component.literal("[Gemini] Bot do Discord nao conectado a ponte (v2.4.0+).")
+                            .withStyle(ChatFormatting.RED),
+                    true
+            );
+            return;
+        }
+
+        Optional<AccountLinkStore.LinkedAccount> linkedOpt = accountLinkStore.findByMinecraftUuid(playerUuid);
+        if (linkedOpt.isEmpty()) {
+            player.displayClientMessage(
+                    Component.literal("[Gemini] Vincule sua conta primeiro: /gemini link")
+                            .withStyle(ChatFormatting.YELLOW),
+                    true
+            );
+            player.sendSystemMessage(Component.literal(
+                            "[Gemini] Para usar a tecla de falar no Discord, vincule sua conta: rode '/gemini link' aqui e '/link <codigo>' no Discord.")
+                    .withStyle(ChatFormatting.YELLOW));
+            return;
+        }
+
+        AccountLinkStore.LinkedAccount linked = linkedOpt.get();
+        JsonObject payload = new JsonObject();
+        payload.addProperty("discordUserId", linked.discordUserId());
+        payload.addProperty("minecraftName", player.getGameProfile().getName());
+        payload.addProperty("visibility", isPrivate ? "PRIVATE" : "PUBLIC");
+
+        actionBridge.dispatch("arm_ptt", payload, 6).thenAccept(res -> server.execute(() -> {
+            ServerPlayer current = server.getPlayerList().getPlayer(playerUuid);
+            if (current == null) {
+                return;
+            }
+            if (res.ok()) {
+                current.displayClientMessage(
+                        Component.literal(isPrivate
+                                        ? "[Gemini] Microfone PRIVADO aberto no Discord! Pode falar..."
+                                        : "[Gemini] Microfone aberto no Discord! Pode falar...")
+                                .withStyle(ChatFormatting.GREEN, ChatFormatting.BOLD),
+                        true
+                );
+                current.playNotifySound(SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.MASTER, 0.35f, 1.35f);
+            } else {
+                current.displayClientMessage(
+                        Component.literal("[Gemini] " + res.message()).withStyle(ChatFormatting.RED),
+                        true
+                );
+                current.sendSystemMessage(Component.literal("[Gemini Discord] " + res.message())
+                        .withStyle(ChatFormatting.YELLOW));
+            }
+        }));
+    }
+
+    /**
+     * Direct in-game music control ({@code /gemini play} / {@code /gemini music ...}) with zero LLM latency.
+     */
+    public void requestDiscordMusic(ServerPlayer player, String action, String query, Integer volume) {
+        MinecraftServer server = player.getServer();
+        if (server == null) {
+            return;
+        }
+        UUID playerUuid = player.getUUID();
+        String playerName = player.getGameProfile().getName();
+        String normAction = action != null ? action.trim().toLowerCase(Locale.ROOT) : "queue";
+
+        if (actionBridge == null || !actionBridge.isBotConnected()) {
+            player.sendSystemMessage(Component.literal(
+                            "[Gemini Musica] Bot do Discord nao esta conectado a ponte (verifique se o bot v2.4.0+ esta rodando).")
+                    .withStyle(ChatFormatting.RED));
+            return;
+        }
+
+        if ("play".equals(normAction) && query != null && !query.isBlank()) {
+            player.sendSystemMessage(Component.literal("[Gemini Musica] Buscando '" + query + "' para tocar no Discord...")
+                    .withStyle(ChatFormatting.GRAY, ChatFormatting.ITALIC));
+        }
+
+        Optional<AccountLinkStore.LinkedAccount> linkedOpt = accountLinkStore.findByMinecraftUuid(playerUuid);
+        JsonObject payload = new JsonObject();
+        payload.addProperty("action", normAction);
+        if (query != null && !query.isBlank()) {
+            payload.addProperty("query", query.trim());
+        }
+        if (volume != null) {
+            payload.addProperty("volume", volume);
+        }
+        linkedOpt.ifPresent(acc -> payload.addProperty("discordUserId", acc.discordUserId()));
+        payload.addProperty("requestedBy", playerName);
+
+        actionBridge.dispatch("discord_music", payload, 15).thenAccept(res -> server.execute(() -> {
+            if (res.ok()) {
+                boolean broadcast = "play".equals(normAction) || "skip".equals(normAction)
+                        || "pause".equals(normAction) || "resume".equals(normAction) || "stop".equals(normAction);
+                Component msg = Component.literal("[Gemini Musica] ")
+                        .withStyle(ChatFormatting.AQUA, ChatFormatting.BOLD)
+                        .append(Component.literal(res.message()).withStyle(ChatFormatting.WHITE));
+                if (broadcast) {
+                    server.getPlayerList().broadcastSystemMessage(msg, false);
+                } else {
+                    ServerPlayer current = server.getPlayerList().getPlayer(playerUuid);
+                    if (current != null) {
+                        current.sendSystemMessage(msg);
+                    }
+                }
+            } else {
+                ServerPlayer current = server.getPlayerList().getPlayer(playerUuid);
+                if (current != null) {
+                    current.sendSystemMessage(Component.literal("[Gemini Musica] " + res.message())
+                            .withStyle(ChatFormatting.RED));
+                }
+            }
+        }));
     }
 
     /**
@@ -114,6 +264,9 @@ public final class GeminiService {
         boolean isOp = player.hasPermissions(opLevel);
         UUID playerUuid = player.getUUID();
         String playerName = player.getGameProfile().getName();
+        String linkedDiscordId = accountLinkStore.findByMinecraftUuid(playerUuid)
+                .map(AccountLinkStore.LinkedAccount::discordUserId)
+                .orElse(null);
 
         long remainingCooldown = checkAndRecordCooldown("mc:" + playerUuid, isOp);
         if (remainingCooldown > 0) {
@@ -178,8 +331,8 @@ public final class GeminiService {
                 : contextSnapshot + "\nMensagem do jogador " + playerName + ":\n" + prompt;
 
         ServerToolExecutor toolExecutor = enableTools
-                ? new ServerToolExecutor(server, playerUuid, playerName, isOp, enableOpTools, opLevel,
-                        enableRaycast, enableScreenCap, screenCaptureManager)
+                ? new ServerToolExecutor(server, playerUuid, playerName, linkedDiscordId, isOp, enableOpTools, opLevel,
+                        enableRaycast, enableScreenCap, screenCaptureManager, actionBridge)
                 : null;
         JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema(detection) : null;
 
@@ -276,9 +429,9 @@ public final class GeminiService {
         GameQueryDetector.Detection detection = onDemandOnly
                 ? GameQueryDetector.analyze(finalPromptText, !attachments.isEmpty())
                 : null;
-        boolean needsServerState = !onDemandOnly || detection.needsAnyTool();
+        boolean needsServerState = !onDemandOnly || detection.needsMinecraftServerState();
 
-        // Fast path: ordinary chat without any game/vision/OP request does NOT touch the Minecraft main thread!
+        // Fast path: ordinary chat (and Discord music requests) skip the Minecraft server main thread!
         if (!needsServerState) {
             executor.submit(() -> runExternalGeminiCall(
                     server,
@@ -400,8 +553,8 @@ public final class GeminiService {
                 : contextSnapshot + "\nMensagem de " + displaySpeaker + " via " + sourceTag + ":\n" + finalPromptText;
 
         ServerToolExecutor toolExecutor = enableTools
-                ? new ServerToolExecutor(server, linkedUuid, displaySpeaker, isOp, enableOpTools, opLevel,
-                        enableRaycast, enableScreenCap, screenCaptureManager)
+                ? new ServerToolExecutor(server, linkedUuid, displaySpeaker, discordId, isOp, enableOpTools, opLevel,
+                        enableRaycast, enableScreenCap, screenCaptureManager, actionBridge)
                 : null;
         JsonArray toolsSchema = toolExecutor != null ? toolExecutor.buildToolsSchema(detection) : null;
 

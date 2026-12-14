@@ -5,8 +5,8 @@ import java.util.Locale;
 import java.util.regex.Pattern;
 
 /**
- * Lightweight, zero-overhead (< 0.1ms) local intent detector that decides whether a user's
- * message actually requests live Minecraft server/player/vision/OP data.
+ * Lightweight, zero-overhead (&lt; 0.1ms) local intent detector that decides whether a user's
+ * message actually requests live Minecraft server/player/vision/OP data or Discord music control.
  * Prevents heavy server-thread world queries and unnecessary Gemini tool-calling round-trips
  * during ordinary conversation.
  */
@@ -16,9 +16,14 @@ public final class GameQueryDetector {
             boolean needsGameInfo,
             boolean needsVision,
             boolean needsScreenCapture,
-            boolean needsOpAction
+            boolean needsOpAction,
+            boolean needsDiscordMusic
     ) {
         public boolean needsAnyTool() {
+            return needsGameInfo || needsVision || needsScreenCapture || needsOpAction || needsDiscordMusic;
+        }
+
+        public boolean needsMinecraftServerState() {
             return needsGameInfo || needsVision || needsScreenCapture || needsOpAction;
         }
     }
@@ -63,12 +68,24 @@ public final class GameQueryDetector {
             Pattern.CASE_INSENSITIVE
     );
 
+    private static final Pattern DISCORD_MUSIC_PATTERN = Pattern.compile(
+            "(?:/(?:play|pause|resume|skip|stop|queue|volume)\\b|\\b("
+                    + "play|toca|tocar|toque|coloca uma musica|bota uma musica|poe uma musica|"
+                    + "musica|musicas|cancao|playlist|youtube|soundcloud|"
+                    + "pausa|pausar|pause|retoma|retomar|resume|continua a musica|continuar a musica|"
+                    + "pula|pular|skip|proxima musica|"
+                    + "para a musica|parar a musica|parar musica|stop music|"
+                    + "fila|queue|volume|tocando agora|qual musica"
+                    + ")\\b)",
+            Pattern.CASE_INSENSITIVE
+    );
+
     private GameQueryDetector() {
     }
 
     public static Detection analyze(String rawPrompt, boolean hasUserImageAttachments) {
         if (rawPrompt == null || rawPrompt.isBlank()) {
-            return new Detection(false, false, false, false);
+            return new Detection(false, false, false, false, false);
         }
         String norm = stripAccents(rawPrompt).toLowerCase(Locale.ROOT);
 
@@ -77,13 +94,14 @@ public final class GameQueryDetector {
         // If the user already sent a Discord screenshot attachment, don't auto-capture their MC screen unless they ask
         boolean needsScreen = !hasUserImageAttachments && SCREEN_CAPTURE_PATTERN.matcher(norm).find();
         boolean needsOp = OP_ACTION_PATTERN.matcher(norm).find();
+        boolean needsMusic = DISCORD_MUSIC_PATTERN.matcher(norm).find();
 
         // Explicit screen requests also benefit from raycast vision context
         if (needsScreen) {
             needsVision = true;
         }
 
-        return new Detection(needsGameInfo, needsVision, needsScreen, needsOp);
+        return new Detection(needsGameInfo, needsVision, needsScreen, needsOp, needsMusic);
     }
 
     static String stripAccents(String input) {

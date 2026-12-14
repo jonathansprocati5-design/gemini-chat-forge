@@ -45,14 +45,20 @@ public final class GeminiBridgeServer {
     private static final int MAX_ATTACHMENTS = 4;
 
     private final GeminiService geminiService;
+    private final DiscordActionBridge actionBridge;
     private volatile MinecraftServer minecraftServer;
     private HttpServer httpServer;
     private ExecutorService httpExecutor;
     private String boundHost;
     private int boundPort;
 
-    public GeminiBridgeServer(GeminiService geminiService) {
+    public GeminiBridgeServer(GeminiService geminiService, DiscordActionBridge actionBridge) {
         this.geminiService = geminiService;
+        this.actionBridge = actionBridge;
+    }
+
+    public boolean isDiscordBotConnected() {
+        return actionBridge != null && actionBridge.isBotConnected();
     }
 
     public synchronized boolean startOrRestart(MinecraftServer server) {
@@ -84,9 +90,11 @@ public final class GeminiBridgeServer {
             srv.createContext("/api/v1/link", this::handleLink);
             srv.createContext("/api/v1/unlink", this::handleUnlink);
             srv.createContext("/api/v1/memory/clear", this::handleClearMemory);
+            srv.createContext("/api/v1/actions/poll", this::handleActionsPoll);
+            srv.createContext("/api/v1/actions/result", this::handleActionResult);
 
             AtomicInteger id = new AtomicInteger(1);
-            ExecutorService exec = Executors.newFixedThreadPool(4, r -> {
+            ExecutorService exec = Executors.newFixedThreadPool(8, r -> {
                 Thread t = new Thread(r, "GeminiBridge-HTTP-" + id.getAndIncrement());
                 t.setDaemon(true);
                 return t;
@@ -140,7 +148,7 @@ public final class GeminiBridgeServer {
         MinecraftServer srv = this.minecraftServer;
         JsonObject out = new JsonObject();
         out.addProperty("ok", true);
-        out.addProperty("version", "2.3.0");
+        out.addProperty("version", "2.4.0");
         out.addProperty("model", GeminiConfig.MODEL.get());
         out.addProperty("apiKeyConfigured", GeminiConfig.isApiKeyConfigured());
         out.addProperty("onlinePlayers", srv != null ? srv.getPlayerCount() : 0);
@@ -149,6 +157,7 @@ public final class GeminiBridgeServer {
         out.addProperty("publicMemorySize", geminiService.getMemory().size(ConversationMemory.PUBLIC_KEY));
         out.addProperty("raycastVisionEnabled", GeminiConfig.ENABLE_RAYCAST_VISION.get());
         out.addProperty("screenCaptureEnabled", GeminiConfig.ENABLE_SCREEN_CAPTURE.get());
+        out.addProperty("discordBotConnected", isDiscordBotConnected());
         sendJson(exchange, 200, out);
     }
 
@@ -329,6 +338,75 @@ public final class GeminiBridgeServer {
         out.addProperty("success", true);
         out.addProperty("scope", "private");
         out.addProperty("removedMessages", removed);
+        sendJson(exchange, 200, out);
+    }
+
+    private void handleActionsPoll(HttpExchange exchange) throws IOException {
+        if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, errorObj("Metodo nao permitido."));
+            return;
+        }
+        if (!authorize(exchange)) {
+            sendJson(exchange, 401, errorObj("Token de autorizacao invalido."));
+            return;
+        }
+        if (actionBridge == null) {
+            JsonObject empty = new JsonObject();
+            empty.add("actions", new JsonArray());
+            sendJson(exchange, 200, empty);
+            return;
+        }
+
+        try {
+            List<DiscordActionBridge.PendingAction> batch = actionBridge.pollActions(20_000L);
+            JsonArray arr = new JsonArray();
+            for (DiscordActionBridge.PendingAction action : batch) {
+                JsonObject item = new JsonObject();
+                item.addProperty("id", action.id());
+                item.addProperty("type", action.type());
+                item.add("payload", action.payload());
+                arr.add(item);
+            }
+            JsonObject out = new JsonObject();
+            out.addProperty("ok", true);
+            out.add("actions", arr);
+            sendJson(exchange, 200, out);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            JsonObject out = new JsonObject();
+            out.addProperty("ok", true);
+            out.add("actions", new JsonArray());
+            sendJson(exchange, 200, out);
+        }
+    }
+
+    private void handleActionResult(HttpExchange exchange) throws IOException {
+        if (!"POST".equalsIgnoreCase(exchange.getRequestMethod())) {
+            sendJson(exchange, 405, errorObj("Metodo nao permitido."));
+            return;
+        }
+        if (!authorize(exchange)) {
+            sendJson(exchange, 401, errorObj("Token de autorizacao invalido."));
+            return;
+        }
+
+        JsonObject body = parseJsonBody(exchange);
+        if (body == null) {
+            sendJson(exchange, 400, errorObj("JSON invalido."));
+            return;
+        }
+
+        String id = getString(body, "id", "");
+        boolean ok = body.has("ok") && !body.get("ok").isJsonNull() && body.get("ok").getAsBoolean();
+        String message = getString(body, "message", ok ? "OK" : "Falha na acao.");
+        JsonObject data = body.has("data") && body.get("data").isJsonObject()
+                ? body.getAsJsonObject("data")
+                : null;
+
+        boolean matched = actionBridge != null && actionBridge.completeAction(id, ok, message, data);
+        JsonObject out = new JsonObject();
+        out.addProperty("success", true);
+        out.addProperty("matched", matched);
         sendJson(exchange, 200, out);
     }
 

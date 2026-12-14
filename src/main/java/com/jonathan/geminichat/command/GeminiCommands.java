@@ -8,6 +8,7 @@ import com.jonathan.geminichat.config.GeminiConfig;
 import com.jonathan.geminichat.memory.ConversationMemory;
 import com.jonathan.geminichat.vision.ScreenCaptureManager;
 import com.mojang.brigadier.CommandDispatcher;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.context.CommandContext;
 import net.minecraft.ChatFormatting;
@@ -29,6 +30,8 @@ import java.util.Optional;
  * <ul>
  *     <li>{@code /gemini public <mensagem>}</li>
  *     <li>{@code /gemini private <mensagem>}</li>
+ *     <li>{@code /gemini play <busca>} / {@code /gemini music play|pause|resume|skip|stop|queue|volume}</li>
+ *     <li>{@code /gemini falar [privado]}</li>
  *     <li>{@code /gemini model [nome]} (OP para alterar)</li>
  *     <li>{@code /gemini vision [on|off|status]}</li>
  *     <li>{@code /gemini link} / {@code /gemini unlink}</li>
@@ -65,6 +68,24 @@ public final class GeminiCommands {
                 .then(Commands.literal("private")
                         .then(Commands.argument("mensagem", StringArgumentType.greedyString())
                                 .executes(ctx -> handleAsk(ctx, TriggerParser.Visibility.PRIVATE))))
+                .then(Commands.literal("play")
+                        .then(Commands.argument("busca", StringArgumentType.greedyString())
+                                .executes(ctx -> handleDiscordMusic(ctx, "play", StringArgumentType.getString(ctx, "busca"), null))))
+                .then(Commands.literal("music")
+                        .then(Commands.literal("play")
+                                .then(Commands.argument("busca", StringArgumentType.greedyString())
+                                        .executes(ctx -> handleDiscordMusic(ctx, "play", StringArgumentType.getString(ctx, "busca"), null))))
+                        .then(Commands.literal("pause").executes(ctx -> handleDiscordMusic(ctx, "pause", null, null)))
+                        .then(Commands.literal("resume").executes(ctx -> handleDiscordMusic(ctx, "resume", null, null)))
+                        .then(Commands.literal("skip").executes(ctx -> handleDiscordMusic(ctx, "skip", null, null)))
+                        .then(Commands.literal("stop").executes(ctx -> handleDiscordMusic(ctx, "stop", null, null)))
+                        .then(Commands.literal("queue").executes(ctx -> handleDiscordMusic(ctx, "queue", null, null)))
+                        .then(Commands.literal("volume")
+                                .then(Commands.argument("nivel", IntegerArgumentType.integer(0, 150))
+                                        .executes(ctx -> handleDiscordMusic(ctx, "volume", null, IntegerArgumentType.getInteger(ctx, "nivel"))))))
+                .then(Commands.literal("falar")
+                        .executes(ctx -> handleFalar(ctx, false))
+                        .then(Commands.literal("privado").executes(ctx -> handleFalar(ctx, true))))
                 .then(Commands.literal("model")
                         .executes(this::handleShowModel)
                         .then(Commands.argument("nome", StringArgumentType.word())
@@ -248,9 +269,32 @@ public final class GeminiCommands {
 
         source.sendSuccess(() -> Component.literal(
                         "[Gemini Bridge] Estado: " + (running ? "ONLINE (" + addr + ")" : "OFFLINE")
+                                + " | Bot Discord: " + (bridgeServer != null && bridgeServer.isDiscordBotConnected() ? "CONECTADO" : "DESCONECTADO")
                                 + " | Token: " + (tokenConfigured ? "CONFIGURADO" : "VAZIO")
                                 + " | Contas vinculadas: " + linked)
                 .withStyle(running ? ChatFormatting.GREEN : ChatFormatting.YELLOW), false);
+        return 1;
+    }
+
+    private int handleDiscordMusic(CommandContext<CommandSourceStack> ctx, String action, String query, Integer volume) {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.literal("[Gemini] Execute este comando como jogador no Minecraft."));
+            return 0;
+        }
+        geminiService.requestDiscordMusic(player, action, query, volume);
+        return 1;
+    }
+
+    private int handleFalar(CommandContext<CommandSourceStack> ctx, boolean isPrivate) {
+        CommandSourceStack source = ctx.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.literal("[Gemini] Execute este comando como jogador no Minecraft."));
+            return 0;
+        }
+        geminiService.requestDiscordPttArm(player, isPrivate);
         return 1;
     }
 
@@ -306,9 +350,11 @@ public final class GeminiCommands {
         if (player != null) {
             Optional<AccountLinkStore.LinkedAccount> linked = geminiService.getAccountLinkStore()
                     .findByMinecraftUuid(player.getUUID());
-            discordStatus = " | Discord: " + (linked.isPresent() ? "vinculado (" + linked.get().discordUsername() + ")" : "nao vinculado");
+            discordStatus = " | Sua conta Discord: " + (linked.isPresent() ? "vinculada (" + linked.get().discordUsername() + ")" : "nao vinculada");
         }
-        String bridgeState = (bridgeServer != null && bridgeServer.isRunning()) ? "ON" : "OFF";
+        String bridgeState = (bridgeServer != null && bridgeServer.isRunning())
+                ? (bridgeServer.isDiscordBotConnected() ? "ON (bot conectado)" : "ON (aguardando bot)")
+                : "OFF";
 
         String statusMsg = String.format(
                 "[Gemini Status] Modelo: %s (thinking=%s) | Consultas sob demanda: %s | API Key: %s | Visao 3D: %s | Tela: %s | Bridge: %s | Memoria: pub=%d, priv=%d%s",

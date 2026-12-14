@@ -61,6 +61,15 @@ public final class GeminiNetwork {
                 Optional.of(NetworkDirection.PLAY_TO_SERVER)
         );
 
+        CHANNEL.registerMessage(
+                id++,
+                PttArmRequestPacket.class,
+                PttArmRequestPacket::encode,
+                PttArmRequestPacket::decode,
+                PttArmRequestPacket::handle,
+                Optional.of(NetworkDirection.PLAY_TO_SERVER)
+        );
+
         registered = true;
     }
 }
